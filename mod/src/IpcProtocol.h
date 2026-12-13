@@ -12,7 +12,7 @@ namespace ammod::ipc {
 
 inline constexpr std::uint32_t kMagic = 0x50494D41; // "AMIP" little-endian
 inline constexpr std::uint16_t kProtocolMajor = 2;
-inline constexpr std::uint16_t kProtocolMinor = 1; // added selectedEndpointId + expanded detail
+inline constexpr std::uint16_t kProtocolMinor = 2; // chunked EndpointList support
 inline constexpr std::size_t kEndpointIdChars = 256;
 inline constexpr std::size_t kEndpointNameChars = 128;
 inline constexpr std::size_t kFormatChars = 160;
@@ -110,7 +110,10 @@ struct Message {
     HRESULT hresult{S_OK};
     std::uint32_t hardwareBufferMs{20};
     std::uint8_t enabledIntent{};
-    std::uint8_t reserved[7]{};
+    // Chunk metadata for multi-message EndpointList transfers (0/1 = single message).
+    std::uint8_t chunkIndex{};
+    std::uint8_t chunkCount{};
+    std::uint8_t reserved[5]{};
     wchar_t endpointId[kEndpointIdChars]{};
     wchar_t endpointName[kEndpointNameChars]{};
     wchar_t format[kFormatChars]{};

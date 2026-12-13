@@ -58,7 +58,7 @@ add_library(am_exclusive_hook SHARED
 target_include_directories(am_exclusive_hook PRIVATE
   src "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rigtorp-SPSCQueue/include")
 target_compile_definitions(am_exclusive_hook PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(am_exclusive_hook PRIVATE minhook ole32 uuid advapi32 avrt)
+target_link_libraries(am_exclusive_hook PRIVATE minhook ole32 uuid advapi32 avrt version)
 set_target_properties(am_exclusive_hook PROPERTIES OUTPUT_NAME "am-exclusive-hook")
 
 add_library(am_exclusive_ui SHARED src/UiAdapter.cpp src/IpcTransport.cpp)
@@ -75,7 +75,7 @@ target_link_libraries(am_exclusive_media_control PRIVATE ole32 runtimeobject win
 add_executable(am_exclusive_broker src/Broker.cpp src/IpcTransport.cpp)
 target_include_directories(am_exclusive_broker PRIVATE src)
 target_compile_definitions(am_exclusive_broker PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(am_exclusive_broker PRIVATE advapi32 ole32 comctl32)
+target_link_libraries(am_exclusive_broker PRIVATE advapi32 ole32 uuid comctl32)
 set_target_properties(am_exclusive_broker PROPERTIES OUTPUT_NAME "am-exclusive-broker")
 add_custom_command(TARGET am_exclusive_broker POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different

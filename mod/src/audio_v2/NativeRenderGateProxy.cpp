@@ -70,6 +70,20 @@ bool IsUsableSharedFormat(const WAVEFORMATEX* format) noexcept {
         format->nBlockAlign != 0;
 }
 
+bool IsFloat32StereoFormat(const WAVEFORMATEX* format) noexcept {
+    if (!format || format->nChannels != 2 || format->wBitsPerSample != 32 ||
+        format->nBlockAlign != sizeof(float) * 2u) {
+        return false;
+    }
+    if (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+    if (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        format->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format);
+        return ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    }
+    return false;
+}
+
 class PumpAudioClock final : public IAudioClock {
 public:
     explicit PumpAudioClock(UINT32 sampleRate) noexcept : sampleRate_(sampleRate) {
@@ -315,8 +329,11 @@ private:
 
 void NativeRenderGateState::Add(NativeRenderGateProxy* proxy) noexcept {
     if (!proxy) return;
-    std::lock_guard lock(mutex_);
-    proxies_.push_back(proxy);
+    try {
+        std::lock_guard lock(mutex_);
+        proxies_.push_back(proxy);
+    } catch (const std::bad_alloc&) {
+    }
 }
 
 void NativeRenderGateState::Remove(NativeRenderGateProxy* proxy) noexcept {
@@ -327,16 +344,34 @@ void NativeRenderGateState::Remove(NativeRenderGateProxy* proxy) noexcept {
 }
 
 void NativeRenderGateState::DetachAll() noexcept {
-    std::lock_guard lock(mutex_);
-    for (auto* proxy : proxies_) {
-        if (proxy) proxy->DetachInner();
+    std::vector<NativeRenderGateProxy*> snapshot;
+    try {
+        std::lock_guard lock(mutex_);
+        snapshot.reserve(proxies_.size());
+        for (auto* proxy : proxies_) {
+            if (proxy && proxy->TryAddRef()) snapshot.push_back(proxy);
+        }
+    } catch (const std::bad_alloc&) {
+    }
+    for (auto* proxy : snapshot) {
+        proxy->DetachInner();
+        proxy->Release();
     }
 }
 
 void NativeRenderGateState::EnableShadowAll() noexcept {
-    std::lock_guard lock(mutex_);
-    for (auto* proxy : proxies_) {
-        if (proxy) proxy->EnableShadowMode();
+    std::vector<NativeRenderGateProxy*> snapshot;
+    try {
+        std::lock_guard lock(mutex_);
+        snapshot.reserve(proxies_.size());
+        for (auto* proxy : proxies_) {
+            if (proxy && proxy->TryAddRef()) snapshot.push_back(proxy);
+        }
+    } catch (const std::bad_alloc&) {
+    }
+    for (auto* proxy : snapshot) {
+        proxy->EnableShadowMode();
+        proxy->Release();
     }
 }
 
@@ -350,12 +385,11 @@ void NativeRenderGateProxy::DetachInner() noexcept {
     }
     // The handoff callback can run on a control thread while Apple's render
     // thread is between GetBuffer and ReleaseBuffer. Divert new calls to the
-    // private shadow surface, wait for the one real endpoint packet to return,
-    // and only then release the inner render service. Releasing it earlier
-    // makes the next ReleaseBuffer land on a dead ownership state and can make
-    // AMPLibraryAgent fast-fail with STATUS_STACK_BUFFER_OVERRUN.
+    // private shadow surface, wait (bounded) for the one real endpoint packet
+    // to return, and only then release the inner render service.
     handoffPending_ = true;
-    drainCv_.wait(lock, [this] { return !nativeBufferInFlight_; });
+    (void)drainCv_.wait_for(lock, std::chrono::milliseconds(250),
+                            [this] { return !nativeBufferInFlight_; });
     if (acquiredData_ && acquiredFrames_ != 0) {
         // The native render thread can be between GetBuffer and ReleaseBuffer
         // while the handoff is requested. Close that outstanding packet before
@@ -365,6 +399,7 @@ void NativeRenderGateProxy::DetachInner() noexcept {
     acquiredData_ = nullptr;
     acquiredFrames_ = 0;
     shadowAcquired_ = false;
+    nativeBufferInFlight_ = false;
     inner_->Release();
     inner_ = nullptr;
     shadowMode_ = true;
@@ -437,6 +472,7 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Initialize(
     }
     if (SUCCEEDED(result) && format) {
         blockAlign_.store(format->nBlockAlign, std::memory_order_release);
+        isFloat32Stereo_.store(IsFloat32StereoFormat(format), std::memory_order_release);
     }
     if (callbacks_.onInitialize) {
         callbacks_.onInitialize(callbacks_.context, this, endpoint_.c_str(), shareMode,
@@ -695,7 +731,8 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetService(REFIID iid, void** 
     }
     if (softwareRender) {
         auto* proxy = new (std::nothrow) NativeRenderGateProxy(
-            nullptr, callbacks_, this, blockAlign_.load(std::memory_order_acquire), renderState_);
+            nullptr, callbacks_, this, blockAlign_.load(std::memory_order_acquire),
+            isFloat32Stereo_.load(std::memory_order_acquire), renderState_);
         if (!proxy) {
             TraceService(iid, E_OUTOFMEMORY);
             Trace(serviceName, E_OUTOFMEMORY);
@@ -715,7 +752,8 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetService(REFIID iid, void** 
 
     auto* render = static_cast<IAudioRenderClient*>(*service);
     auto* proxy = new (std::nothrow) NativeRenderGateProxy(
-        render, callbacks_, this, blockAlign_.load(std::memory_order_acquire), renderState_);
+        render, callbacks_, this, blockAlign_.load(std::memory_order_acquire),
+        isFloat32Stereo_.load(std::memory_order_acquire), renderState_);
     if (!proxy) {
         render->Release();
         *service = nullptr;

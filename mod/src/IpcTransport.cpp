@@ -47,23 +47,173 @@ bool ReadMessage(HANDLE pipe, Message& message) {
 }
 
 bool ReadMessageTimeout(HANDLE pipe, Message& message, DWORD timeoutMs) {
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-    for (;;) {
-        DWORD available{};
-        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) return false;
-        if (available >= sizeof(Message)) return ReadMessage(pipe, message);
-        if (GetTickCount64() >= deadline) {
-            SetLastError(ERROR_TIMEOUT);
-            return false;
-        }
-        Sleep(10);
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!event) return false;
+    OVERLAPPED ov{};
+    ov.hEvent = event;
+    DWORD read{};
+    if (ReadFile(pipe, &message, sizeof(message), &read, &ov)) {
+        CloseHandle(event);
+        return read == sizeof(message) && IsValid(message);
     }
+    const DWORD err = GetLastError();
+    if (err != ERROR_IO_PENDING) {
+        CloseHandle(event);
+        return false;
+    }
+    const DWORD wait = WaitForSingleObject(event, timeoutMs);
+    if (wait == WAIT_OBJECT_0) {
+        const bool ok = GetOverlappedResult(pipe, &ov, &read, FALSE) != FALSE;
+        CloseHandle(event);
+        return ok && read == sizeof(message) && IsValid(message);
+    }
+    CancelIoEx(pipe, &ov);
+    (void)GetOverlappedResult(pipe, &ov, &read, TRUE);
+    CloseHandle(event);
+    SetLastError(wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_OPERATION_ABORTED);
+    return false;
 }
 
 bool WriteMessage(HANDLE pipe, const Message& message) {
     if (!IsValid(message)) return false;
     DWORD written{};
     return WriteFile(pipe, &message, sizeof(message), &written, nullptr) && written == sizeof(message);
+}
+
+bool WriteMessageOverlapped(HANDLE pipe, const Message& message,
+                            HANDLE writeEvent, DWORD timeoutMs) {
+    if (!IsValid(message) || pipe == INVALID_HANDLE_VALUE || !pipe) return false;
+    HANDLE localEvent{};
+    HANDLE event = writeEvent;
+    if (!event) {
+        localEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!localEvent) return false;
+        event = localEvent;
+    } else {
+        ResetEvent(event);
+    }
+    OVERLAPPED ov{};
+    ov.hEvent = event;
+    DWORD written{};
+    if (WriteFile(pipe, &message, sizeof(message), &written, &ov)) {
+        if (localEvent) CloseHandle(localEvent);
+        return written == sizeof(message);
+    }
+    const DWORD err = GetLastError();
+    if (err != ERROR_IO_PENDING) {
+        if (localEvent) CloseHandle(localEvent);
+        return false;
+    }
+    const DWORD wait = WaitForSingleObject(event, timeoutMs);
+    bool ok = false;
+    if (wait == WAIT_OBJECT_0) {
+        ok = GetOverlappedResult(pipe, &ov, &written, FALSE) != FALSE &&
+             written == sizeof(message);
+    } else {
+        CancelIoEx(pipe, &ov);
+        (void)GetOverlappedResult(pipe, &ov, &written, TRUE);
+    }
+    if (localEvent) CloseHandle(localEvent);
+    return ok;
+}
+
+bool ConnectPipeOverlapped(HANDLE pipe, HANDLE shutdownEvent) {
+    if (pipe == INVALID_HANDLE_VALUE || !pipe) return false;
+    HANDLE connectEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!connectEvent) return false;
+    OVERLAPPED ov{};
+    ov.hEvent = connectEvent;
+    if (ConnectNamedPipe(pipe, &ov)) {
+        CloseHandle(connectEvent);
+        return true;
+    }
+    const DWORD err = GetLastError();
+    if (err == ERROR_PIPE_CONNECTED) {
+        CloseHandle(connectEvent);
+        return true;
+    }
+    if (err != ERROR_IO_PENDING) {
+        CloseHandle(connectEvent);
+        return false;
+    }
+    HANDLE waitHandles[2] = {connectEvent, shutdownEvent};
+    const DWORD count = shutdownEvent ? 2u : 1u;
+    const DWORD wait = WaitForMultipleObjects(count, waitHandles, FALSE, INFINITE);
+    bool connected = false;
+    if (wait == WAIT_OBJECT_0) {
+        DWORD ignored{};
+        connected = GetOverlappedResult(pipe, &ov, &ignored, FALSE) != FALSE;
+    } else {
+        CancelIoEx(pipe, &ov);
+        DWORD ignored{};
+        (void)GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+    }
+    CloseHandle(connectEvent);
+    return connected;
+}
+
+AsyncMessageReader::AsyncMessageReader(HANDLE pipe) noexcept : pipe_(pipe) {
+    readEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
+
+AsyncMessageReader::~AsyncMessageReader() {
+    CancelAndWait();
+    if (readEvent_) {
+        CloseHandle(readEvent_);
+        readEvent_ = nullptr;
+    }
+}
+
+ReadPollResult AsyncMessageReader::Poll(Message& outMessage) noexcept {
+    if (!readEvent_ || pipe_ == INVALID_HANDLE_VALUE || !pipe_) {
+        return ReadPollResult::Disconnected;
+    }
+    if (pending_) {
+        if (WaitForSingleObject(readEvent_, 0) != WAIT_OBJECT_0) {
+            return ReadPollResult::Pending;
+        }
+        DWORD bytesRead{};
+        const BOOL ok = GetOverlappedResult(pipe_, &overlapped_, &bytesRead, FALSE);
+        pending_ = false;
+        ResetEvent(readEvent_);
+        if (!ok || bytesRead != sizeof(Message)) {
+            return ReadPollResult::Disconnected;
+        }
+        if (IsValid(buffer_)) {
+            outMessage = buffer_;
+            return ReadPollResult::MessageReady;
+        }
+        // Invalid frame; fall through to post next read or disconnect.
+        return ReadPollResult::Disconnected;
+    }
+
+    ResetEvent(readEvent_);
+    overlapped_ = {};
+    overlapped_.hEvent = readEvent_;
+    DWORD bytesRead{};
+    if (ReadFile(pipe_, &buffer_, sizeof(buffer_), &bytesRead, &overlapped_)) {
+        ResetEvent(readEvent_);
+        if (bytesRead == sizeof(Message) && IsValid(buffer_)) {
+            outMessage = buffer_;
+            return ReadPollResult::MessageReady;
+        }
+        return ReadPollResult::Disconnected;
+    }
+    const DWORD err = GetLastError();
+    if (err == ERROR_IO_PENDING) {
+        pending_ = true;
+        return ReadPollResult::Pending;
+    }
+    return ReadPollResult::Disconnected;
+}
+
+void AsyncMessageReader::CancelAndWait() noexcept {
+    if (pending_ && pipe_ != INVALID_HANDLE_VALUE && pipe_) {
+        CancelIoEx(pipe_, &overlapped_);
+        DWORD ignored{};
+        (void)GetOverlappedResult(pipe_, &overlapped_, &ignored, TRUE);
+        pending_ = false;
+    }
 }
 
 PipeSecurity::PipeSecurity() {

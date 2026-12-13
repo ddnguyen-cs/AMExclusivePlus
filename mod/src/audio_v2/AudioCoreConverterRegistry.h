@@ -173,6 +173,8 @@ public:
         slot->nextFrame.store(0, std::memory_order_release);
         slot->discontinuity.store(true, std::memory_order_release);
         slot->bound.store(true, std::memory_order_release);
+        boundSlotHint_.store(static_cast<std::size_t>(slot - slots_.data()),
+                             std::memory_order_release);
         return true;
     }
 
@@ -286,6 +288,10 @@ public:
         if (auto* slot = FindSlot(converter)) {
             slot->bound.store(false, std::memory_order_release);
             slot->discontinuity.store(true, std::memory_order_release);
+            const auto index = static_cast<std::size_t>(slot - slots_.data());
+            std::size_t expected = index;
+            boundSlotHint_.compare_exchange_strong(
+                expected, kInvalidSlot, std::memory_order_acq_rel, std::memory_order_acquire);
         }
     }
 
@@ -300,10 +306,15 @@ public:
         if (auto* slot = FindSlot(converter)) {
             slot->bound.store(false, std::memory_order_release);
             slot->key.store(0, std::memory_order_release);
+            const auto index = static_cast<std::size_t>(slot - slots_.data());
+            std::size_t expected = index;
+            boundSlotHint_.compare_exchange_strong(
+                expected, kInvalidSlot, std::memory_order_acq_rel, std::memory_order_acquire);
         }
     }
 
     void RetireAll() noexcept {
+        boundSlotHint_.store(kInvalidSlot, std::memory_order_release);
         for (auto& slot : slots_) {
             slot.bound.store(false, std::memory_order_release);
             slot.key.store(0, std::memory_order_release);
@@ -313,9 +324,9 @@ public:
     bool Snapshot(void* converter, ConverterRegistrationSnapshot& snapshot) const noexcept {
         if (!converter) return false;
         const auto key = reinterpret_cast<std::uintptr_t>(converter);
-        for (std::size_t index = 0; index < slots_.size(); ++index) {
+        auto readSlot = [&](std::size_t index) noexcept -> bool {
             const auto& slot = slots_[index];
-            if (slot.key.load(std::memory_order_acquire) != key) continue;
+            if (slot.key.load(std::memory_order_acquire) != key) return false;
             snapshot.slot = index;
             snapshot.registration.converter = converter;
             snapshot.registration.outputFormat = {
@@ -353,6 +364,12 @@ public:
             // Validate publication once more. A concurrent retire/reuse makes
             // this callback a no-op instead of using a mixed descriptor.
             return slot.key.load(std::memory_order_acquire) == key;
+        };
+        const auto hint = boundSlotHint_.load(std::memory_order_acquire);
+        if (hint < slots_.size() && readSlot(hint)) return true;
+        for (std::size_t index = 0; index < slots_.size(); ++index) {
+            if (index == hint) continue;
+            if (readSlot(index)) return true;
         }
         return false;
     }
@@ -361,13 +378,21 @@ public:
                      std::uint64_t& firstFrame, bool& discontinuity) noexcept {
         if (!converter || frames == 0) return false;
         const auto key = reinterpret_cast<std::uintptr_t>(converter);
-        for (auto& slot : slots_) {
+        auto claimSlot = [&](Slot& slot) noexcept -> bool {
             if (slot.key.load(std::memory_order_acquire) != key ||
-                !slot.bound.load(std::memory_order_acquire)) continue;
+                !slot.bound.load(std::memory_order_acquire)) {
+                return false;
+            }
             firstFrame = slot.nextFrame.fetch_add(frames, std::memory_order_acq_rel);
             discontinuity = slot.discontinuity.exchange(false, std::memory_order_acq_rel);
             return slot.key.load(std::memory_order_acquire) == key &&
                    slot.bound.load(std::memory_order_acquire);
+        };
+        const auto hint = boundSlotHint_.load(std::memory_order_acquire);
+        if (hint < slots_.size() && claimSlot(slots_[hint])) return true;
+        for (std::size_t index = 0; index < slots_.size(); ++index) {
+            if (index == hint) continue;
+            if (claimSlot(slots_[index])) return true;
         }
         return false;
     }
@@ -400,9 +425,14 @@ private:
 
     static constexpr std::uintptr_t kReservedKey = 1;
     static constexpr std::uintptr_t kNativeAacPseudoConverterKey = 0xAA00CC00u;
+    static constexpr std::size_t kInvalidSlot = kConverterRegistryCapacity;
 
     Slot* FindSlot(void* converter) noexcept {
         const auto key = reinterpret_cast<std::uintptr_t>(converter);
+        const auto hint = boundSlotHint_.load(std::memory_order_acquire);
+        if (hint < slots_.size() && slots_[hint].key.load(std::memory_order_acquire) == key) {
+            return &slots_[hint];
+        }
         for (auto& slot : slots_) {
             if (slot.key.load(std::memory_order_acquire) == key) return &slot;
         }
@@ -411,12 +441,17 @@ private:
 
     const Slot* FindSlot(void* converter) const noexcept {
         const auto key = reinterpret_cast<std::uintptr_t>(converter);
+        const auto hint = boundSlotHint_.load(std::memory_order_acquire);
+        if (hint < slots_.size() && slots_[hint].key.load(std::memory_order_acquire) == key) {
+            return &slots_[hint];
+        }
         for (const auto& slot : slots_) {
             if (slot.key.load(std::memory_order_acquire) == key) return &slot;
         }
         return nullptr;
     }
 
+    std::atomic<std::size_t> boundSlotHint_{kInvalidSlot};
     std::array<Slot, kConverterRegistryCapacity> slots_{};
 };
 

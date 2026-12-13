@@ -3,9 +3,11 @@
 #include "ApplePrivateOffsets.h"
 
 #include <MinHook.h>
+#include <winver.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <vector>
 
@@ -342,11 +344,73 @@ std::int32_t __cdecl ApplyTree(void* tree, void* input, void** output, void* inf
     }
 }
 
+bool IsExecutableRvaInModule(HMODULE module, std::uintptr_t rva) noexcept {
+    if (!module || rva == 0) return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+        base + static_cast<std::size_t>(dos->e_lfanew));
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return false;
+    }
+    if (rva >= nt->OptionalHeader.SizeOfImage ||
+        nt->OptionalHeader.SizeOfImage - rva < 16u) {
+        return false;
+    }
+    const auto* section = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+        const std::uintptr_t start = section->VirtualAddress;
+        const std::uintptr_t size = std::max<std::uintptr_t>(
+            section->Misc.VirtualSize, section->SizeOfRawData);
+        if (rva >= start && rva < start + size && (start + size - rva) >= 16u) {
+            if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) return false;
+            const auto firstByte = *reinterpret_cast<const unsigned char*>(base + rva);
+            // Reject obvious inter-function padding (int3 / zero-fill) at the target.
+            return firstByte != 0xCCu && firstByte != 0x00u;
+        }
+    }
+    return false;
+}
+
+bool MatchesVerifiedAppleMusicBuild(HMODULE coreMedia) {
+    wchar_t mediaPath[32768]{};
+    const DWORD length = GetModuleFileNameW(
+        coreMedia, mediaPath, static_cast<DWORD>(std::size(mediaPath)));
+    if (!length || length >= std::size(mediaPath)) return false;
+
+    const std::wstring pathText(mediaPath, length);
+    if (pathText.find(ammod::apple_private::verified_build::kPackageVersion) !=
+        std::wstring::npos) {
+        return true;
+    }
+
+    const auto appleExe = std::filesystem::path(pathText).parent_path() / L"AppleMusic.exe";
+    DWORD handle{};
+    const DWORD infoSize = GetFileVersionInfoSizeW(appleExe.c_str(), &handle);
+    if (!infoSize) return false;
+    std::vector<BYTE> buffer(infoSize);
+    if (!GetFileVersionInfoW(appleExe.c_str(), 0, infoSize, buffer.data())) return false;
+    VS_FIXEDFILEINFO* fixed{};
+    UINT fixedLen{};
+    if (!VerQueryValueW(buffer.data(), L"\\", reinterpret_cast<void**>(&fixed), &fixedLen) ||
+        !fixed || fixedLen < sizeof(VS_FIXEDFILEINFO)) {
+        return false;
+    }
+    const std::wstring version =
+        std::to_wstring(HIWORD(fixed->dwFileVersionMS)) + L"." +
+        std::to_wstring(LOWORD(fixed->dwFileVersionMS)) + L"." +
+        std::to_wstring(HIWORD(fixed->dwFileVersionLS)) + L"." +
+        std::to_wstring(LOWORD(fixed->dwFileVersionLS));
+    return version == ammod::apple_private::verified_build::kAppleMusicFileVersion;
+}
+
 } // namespace
 
-bool Install(HMODULE media, HMODULE foundation, LogFunction log) {
+InstallStatus Install(HMODULE media, HMODULE foundation, LogFunction log) {
     std::lock_guard lock(installMutex);
-    if (installed) return true;
+    if (installed) return InstallStatus::Installed;
     writeLog = log;
     maxSampleRate = reinterpret_cast<decltype(maxSampleRate)>(GetProcAddress(media, "FigAlternateGetMaxAudioSampleRate"));
     arrayCreate = reinterpret_cast<decltype(arrayCreate)>(GetProcAddress(foundation, "CFArrayCreate"));
@@ -361,20 +425,51 @@ bool Install(HMODULE media, HMODULE foundation, LogFunction log) {
     auto target = reinterpret_cast<void*>(GetProcAddress(media, "FigSimpleAlternateFilterCreate"));
     if (!maxSampleRate || !arrayCreate || !arrayValue || !arrayCount || !dataCreate ||
         !dataSetLength || !dataBytes || !dataLength ||
-        !release || !arrayCallbacks || !target) return false;
+        !release || !arrayCallbacks || !target) {
+        return InstallStatus::RetryableFailure;
+    }
+
+    namespace offsets = ammod::apple_private::core_media_filter;
+    if (!MatchesVerifiedAppleMusicBuild(media) ||
+        !IsExecutableRvaInModule(media, offsets::kSimpleApplyRva) ||
+        !IsExecutableRvaInModule(media, offsets::kTreeApplyRva)) {
+        if (writeLog) {
+            writeLog(L"Quality lock private CoreMedia RVA verification failed; refusing unsafe inline hook on unverified Apple Music build");
+        }
+        return InstallStatus::UnsupportedAbi;
+    }
+
     if (!originalCreate && MH_CreateHook(target, reinterpret_cast<void*>(Create),
-                                        reinterpret_cast<void**>(&originalCreate)) != MH_OK) return false;
+                                        reinterpret_cast<void**>(&originalCreate)) != MH_OK) {
+        return InstallStatus::RetryableFailure;
+    }
     const auto status = MH_EnableHook(target);
-    if (status != MH_OK && status != MH_ERROR_ENABLED) return false;
+    if (status != MH_OK && status != MH_ERROR_ENABLED) {
+        MH_RemoveHook(target);
+        originalCreate = nullptr;
+        return InstallStatus::RetryableFailure;
+    }
     mediaBase = reinterpret_cast<std::uintptr_t>(media);
-    auto* treeTarget = reinterpret_cast<void*>(mediaBase +
-        ammod::apple_private::core_media_filter::kTreeApplyRva);
+    auto* treeTarget = reinterpret_cast<void*>(mediaBase + offsets::kTreeApplyRva);
     if (!originalTreeApply && MH_CreateHook(treeTarget, reinterpret_cast<void*>(ApplyTree),
-        reinterpret_cast<void**>(&originalTreeApply)) != MH_OK) return false;
+        reinterpret_cast<void**>(&originalTreeApply)) != MH_OK) {
+        MH_DisableHook(target);
+        MH_RemoveHook(target);
+        originalCreate = nullptr;
+        return InstallStatus::RetryableFailure;
+    }
     const auto treeStatus = MH_EnableHook(treeTarget);
     installed = treeStatus == MH_OK || treeStatus == MH_ERROR_ENABLED;
-    if (installed && writeLog) writeLog(L"Highest ALAC quality filter hook ready");
-    return installed;
+    if (!installed) {
+        MH_DisableHook(target);
+        MH_RemoveHook(target);
+        originalCreate = nullptr;
+        MH_RemoveHook(treeTarget);
+        originalTreeApply = nullptr;
+        return InstallStatus::RetryableFailure;
+    }
+    if (writeLog) writeLog(L"Highest ALAC quality filter hook ready");
+    return InstallStatus::Installed;
 }
 
 void SetEnabled(bool value) noexcept {

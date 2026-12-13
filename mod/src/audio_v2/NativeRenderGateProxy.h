@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -80,9 +81,11 @@ class NativeRenderGateProxy final : public IAudioRenderClient {
 public:
     NativeRenderGateProxy(IAudioRenderClient* inner, NativeAudioCallbacks callbacks,
                           void* clientIdentity, UINT32 bytesPerFrame,
+                          bool isFloat32Stereo,
                           std::shared_ptr<NativeRenderGateState> state) noexcept
         : inner_(inner), callbacks_(callbacks), clientIdentity_(clientIdentity),
-          bytesPerFrame_(bytesPerFrame), state_(std::move(state)) {
+          bytesPerFrame_(bytesPerFrame), isFloat32Stereo_(isFloat32Stereo),
+          state_(std::move(state)) {
         if (state_) state_->Add(this);
     }
 
@@ -102,6 +105,18 @@ public:
     }
 
     ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+
+    bool TryAddRef() noexcept {
+        ULONG current = references_.load(std::memory_order_acquire);
+        while (current != 0) {
+            if (references_.compare_exchange_weak(
+                    current, current + 1, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG remaining = --references_;
@@ -157,6 +172,8 @@ public:
     HRESULT STDMETHODCALLTYPE ReleaseBuffer(UINT32 frames, DWORD flags) override {
         DWORD effectiveFlags = flags;
         bool shadow = false;
+        BYTE* renderData = nullptr;
+        UINT32 renderFrames = 0;
         const bool suppress = ShouldSuppress() ||
             (callbacks_.uiEnabled && callbacks_.uiEnabled(callbacks_.context));
         HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
@@ -166,6 +183,10 @@ public:
             if (shadow) {
                 result = shadowAcquired_ && acquiredFrames_ == frames
                     ? S_OK : AUDCLNT_E_BUFFER_ERROR;
+                if (SUCCEEDED(result) && acquiredData_ && isFloat32Stereo_) {
+                    renderData = acquiredData_;
+                    renderFrames = frames;
+                }
             } else if (inner_) {
                 if (suppress && acquiredData_ && acquiredFrames_ == frames &&
                     bytesPerFrame_ != 0) {
@@ -182,22 +203,22 @@ public:
                     drainCv_.notify_all();
                 }
             }
+            acquiredData_ = nullptr;
+            acquiredFrames_ = 0;
+            shadowAcquired_ = false;
         }
-        if (shadow && acquiredData_ && acquiredFrames_ == frames) {
+        if (shadow && renderData && renderFrames != 0) {
             const bool silent = (effectiveFlags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
             if (callbacks_.onRenderData) {
                 callbacks_.onRenderData(callbacks_.context, clientIdentity_,
-                                        reinterpret_cast<const float*>(acquiredData_),
-                                        frames, silent);
+                                        reinterpret_cast<const float*>(renderData),
+                                        renderFrames, silent);
             }
         }
         if (callbacks_.onReleaseBuffer) {
             callbacks_.onReleaseBuffer(callbacks_.context, clientIdentity_, frames,
                                        result, shadow);
         }
-        acquiredData_ = nullptr;
-        acquiredFrames_ = 0;
-        shadowAcquired_ = false;
         return result;
     }
 
@@ -222,6 +243,7 @@ private:
     NativeAudioCallbacks callbacks_{};
     void* clientIdentity_{};
     UINT32 bytesPerFrame_{};
+    bool isFloat32Stereo_{};
     BYTE* acquiredData_{};
     UINT32 acquiredFrames_{};
     bool shadowMode_{};
@@ -319,6 +341,7 @@ private:
     bool supports2_{};
     bool supports3_{};
     std::atomic<UINT32> blockAlign_{};
+    std::atomic<bool> isFloat32Stereo_{};
     UINT32 pumpSampleRate_{};
     UINT32 pumpQuantumFrames_{};
     UINT32 pumpBufferFrames_{};

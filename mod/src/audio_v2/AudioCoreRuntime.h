@@ -295,9 +295,11 @@ private:
     std::atomic<std::uint64_t> boundMediaGeneration_{};
     std::uint32_t requiredPrebufferFrames_{};
     std::wstring nativeEndpoint_;
-    std::uint32_t nativeClientRate_{44100};
-    std::uint32_t nativeClientChannels_{2};
-    std::uint64_t nativeFrameCursor_{};
+    std::atomic<std::uint32_t> nativeClientRate_{44100};
+    std::atomic<std::uint32_t> nativeClientChannels_{2};
+    std::atomic<std::uint32_t> boundNativeRate_{};
+    std::atomic<std::uint32_t> boundNativeChannels_{};
+    std::atomic<std::uint64_t> nativeFrameCursor_{};
     std::uint64_t nextObservationId_{1000};
     ULONGLONG nextTelemetryTick_{};
     // Read-only classifier snapshots continue while the UI switch is Off.

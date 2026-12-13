@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([string]$InstallDirectory = (Join-Path $env:PUBLIC 'AMExclusive'))
+param(
+    [string]$InstallDirectory = (Join-Path $env:PUBLIC 'AMExclusive'),
+    [string]$ApplicationName = 'AppleInc.AppleMusicWin_nzyj5cx40ttqa!App'
+)
 $ErrorActionPreference = 'Stop'
 $install = [IO.Path]::GetFullPath($InstallDirectory)
 if ($install -ne [IO.Path]::GetFullPath((Join-Path $env:PUBLIC 'AMExclusive'))) {
@@ -29,9 +32,10 @@ $task.Settings.StartWhenAvailable = $false
 $task.Settings.AllowDemandStart = $true
 $trigger = $task.Triggers.Create(0)
 $trigger.Enabled = $true
-$trigger.Subscription = @'
-<QueryList><Query Id="0" Path="Microsoft-Windows-AppModel-Runtime/Admin"><Select Path="Microsoft-Windows-AppModel-Runtime/Admin">*[System[Provider[@Name='Microsoft-Windows-AppModel-Runtime'] and EventID=201] and EventData[Data[@Name='ImageName']='AppleMusic.exe' and Data[@Name='ApplicationName']='AppleInc.AppleMusicWin_nzyj5cx40ttqa!App']]</Select></Query></QueryList>
-'@
+$safeAppName = [Security.SecurityElement]::Escape($ApplicationName)
+$trigger.Subscription = @"
+<QueryList><Query Id="0" Path="Microsoft-Windows-AppModel-Runtime/Admin"><Select Path="Microsoft-Windows-AppModel-Runtime/Admin">*[System[Provider[@Name='Microsoft-Windows-AppModel-Runtime'] and EventID=201] and EventData[Data[@Name='ImageName']='AppleMusic.exe' and Data[@Name='ApplicationName']='$safeAppName']]</Select></Query></QueryList>
+"@
 $action = $task.Actions.Create(0)
 $action.Path = $broker
 $action.WorkingDirectory = $install

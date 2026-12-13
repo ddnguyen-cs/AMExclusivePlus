@@ -175,6 +175,7 @@ Write-ProgressMilestone 32 'stop_runtime'
 
 $preservedMode = $null
 $preservedPeriod100ns = $null
+$preservedEndpointId = $null
 foreach ($existingIni in @(
     (Join-Path $install 'am-exclusive.ini')
 )) {
@@ -190,8 +191,11 @@ foreach ($existingIni in @(
                 $preservedPeriod100ns = $candidatePeriod
             }
         }
+        if ($line -match '^\s*selected_endpoint_id\s*=\s*(.+?)\s*$') {
+            $preservedEndpointId = $Matches[1]
+        }
     }
-    if ($preservedMode -and $preservedPeriod100ns) { break }
+    if ($preservedMode -and $preservedPeriod100ns -and $preservedEndpointId) { break }
 }
 
 if (Test-Path -LiteralPath $install -PathType Container) {
@@ -230,6 +234,20 @@ if ($preservedPeriod100ns) {
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
 }
+if ($preservedEndpointId) {
+    $iniPath = Join-Path $install 'am-exclusive.ini'
+    $iniText = [IO.File]::ReadAllText($iniPath)
+    if ($iniText -match '(?m)^\s*selected_endpoint_id\s*=') {
+        $replacementLine = ("selected_endpoint_id=$preservedEndpointId").Replace('$', '$$')
+        $iniText = [Text.RegularExpressions.Regex]::Replace(
+            $iniText, '(?m)^\s*selected_endpoint_id\s*=.*$', $replacementLine)
+    } else {
+        if ($iniText.Length -gt 0 -and -not $iniText.EndsWith("`n")) { $iniText += "`r`n" }
+        $iniText += "selected_endpoint_id=$preservedEndpointId`r`n"
+    }
+    $utf8NoBom = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
+}
 foreach ($script in $installerScripts) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $install $script) -Force
 }
@@ -249,15 +267,16 @@ $manifest = foreach ($name in $manifestFiles) {
 $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $install 'installed-manifest.json') -Encoding utf8
 Write-ProgressMilestone 78 'write_manifest'
 
-$registration = & (Join-Path $install 'Register-Companion.ps1') -InstallDirectory $install
+$registration = & (Join-Path $install 'Register-Companion.ps1') -InstallDirectory $install -ApplicationName $aumid
 Write-ProgressMilestone 90 'register_companion'
 
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AMExclusive'
 New-Item -Path $uninstallKey -Force | Out-Null
 $uninstallScript = Join-Path $install 'Uninstall-Mod.ps1'
 $uninstallString = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScript`""
+$displayVersion = (Get-Date).ToString('yyyy.MM.dd')
 Set-ItemProperty -Path $uninstallKey -Name DisplayName -Value 'AMExclusive'
-Set-ItemProperty -Path $uninstallKey -Name DisplayVersion -Value '2026.09.08'
+Set-ItemProperty -Path $uninstallKey -Name DisplayVersion -Value $displayVersion
 Set-ItemProperty -Path $uninstallKey -Name Publisher -Value 'AMExclusive'
 Set-ItemProperty -Path $uninstallKey -Name InstallLocation -Value $install
 Set-ItemProperty -Path $uninstallKey -Name DisplayIcon -Value (Join-Path $install 'am-exclusive-broker.exe')

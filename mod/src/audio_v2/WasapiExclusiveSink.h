@@ -73,9 +73,6 @@ struct WasapiSinkConfig final {
     std::wstring endpointId;
     std::uint32_t periodFrames{};
     std::uint32_t alignmentRetries{2};
-    // Non-owning producer notification. The coordinator owns this handle and
-    // keeps it valid until the sink has stopped and closed.
-    HANDLE sourceReadyEvent{};
     void* lifecycleContext{};
     WasapiSinkLifecycleCallback onLifecycle{};
 };
@@ -108,39 +105,36 @@ public:
 
     HRESULT Open(const WasapiSinkConfig& config) noexcept;
     HRESULT Start(IIntegerPcmSource& source) noexcept;
-    void DetachSource() noexcept { source_.store(nullptr, std::memory_order_release); }
+    bool CanReuseRunning(const WasapiSinkConfig& config) const noexcept;
+    void DetachSource() noexcept;
     void Stop() noexcept;
     void Close() noexcept;
 
     WasapiSinkState State() const noexcept { return state_.load(std::memory_order_acquire); }
     WasapiSinkStats Stats() const noexcept;
-    const PcmFormat& Format() const noexcept { return config_.format; }
+    const PcmFormat& Format() const noexcept { return activeFormat_; }
     const std::wstring& EndpointId() const noexcept { return endpointId_; }
     const std::wstring& EndpointName() const noexcept { return endpointName_; }
-    bool WaitingForSource() const noexcept {
-        return waitingForSource_.load(std::memory_order_acquire);
-    }
     bool EndOfStreamSubmitted() const noexcept {
         return endOfStreamSubmitted_.load(std::memory_order_acquire);
     }
-    // The coordinator blocks the render thread from consuming a producer
-    // notification while it pauses/resumes Apple's graph.  This closes the
-    // small race where the source becomes ready between the worker's state
-    // check and its graph-control call.
-    void SetResumeBlocked(bool blocked) noexcept;
 
 private:
     static DWORD WINAPI RenderThreadThunk(void* context) noexcept;
     DWORD RenderThreadMain() noexcept;
 
-    HRESULT ActivateClient() noexcept;
-    HRESULT InitializeClient() noexcept;
+    bool IsRenderThreadAlive() const noexcept;
+    bool MatchesActiveFormatCandidate(const WasapiSinkConfig& config) const noexcept;
+    bool MatchesResolvedEndpoint(const std::wstring& requestedEndpointId) const noexcept;
+    HRESULT ActivateClient(ULONGLONG retryDeadline) noexcept;
+    HRESULT InitializeClient(ULONGLONG retryDeadline) noexcept;
     HRESULT RenderOneBuffer() noexcept;
     void RecordError(HRESULT error) noexcept;
     void NotifyLifecycle(WasapiSinkLifecycleEvent event, HRESULT result) noexcept;
     void ReleaseInterfaces() noexcept;
 
     WasapiSinkConfig config_{};
+    PcmFormat activeFormat_{};
     std::wstring endpointId_;
     std::wstring endpointName_;
     WAVEFORMATEXTENSIBLE waveFormat_{};
@@ -153,14 +147,16 @@ private:
 
     HANDLE shutdownEvent_{};
     HANDLE audioEvent_{};
+    HANDLE sourceDrainedEvent_{};
     HANDLE renderThread_{};
     std::atomic<bool> stopRequested_{};
-    std::atomic<bool> waitingForSource_{};
-    std::atomic<bool> resumeBlocked_{};
+    std::atomic<bool> sourceDetaching_{};
+    std::atomic<std::uint32_t> sourceReaderDepth_{};
     std::atomic<bool> endOfStreamSubmitted_{};
     std::atomic<IIntegerPcmSource*> source_{};
     std::uint32_t bufferFrames_{};
-    bool comInitialized_{};
+    std::uint16_t activeContainerBits_{};
+    std::uint16_t activeChannels_{};
 
     std::atomic<WasapiSinkState> state_{WasapiSinkState::Closed};
     std::atomic<std::uint64_t> submittedFrames_{};

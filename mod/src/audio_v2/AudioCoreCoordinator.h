@@ -78,18 +78,18 @@ public:
     const AudioCoreCoordinatorStats Stats() const noexcept;
     const WasapiExclusiveSink& Sink() const noexcept { return sink_; }
     WasapiSinkState SinkState() const noexcept { return sink_.State(); }
-    void SetSinkResumeBlocked(bool blocked) noexcept { sink_.SetResumeBlocked(blocked); }
-    std::size_t BufferedBlocks() const noexcept { return queue_ ? queue_->Size() : 0; }
+    std::size_t BufferedBlocks() const noexcept {
+        return queueActive_.load(std::memory_order_acquire) && queue_ ? queue_->Size() : 0;
+    }
     std::size_t BufferedFrames() const noexcept {
-        return queue_ ? queue_->QueuedFrames() : 0;
+        return queueActive_.load(std::memory_order_acquire) && queue_ ? queue_->QueuedFrames() : 0;
     }
     std::size_t AvailableFrames() const noexcept {
         return source_ ? source_->AvailableFrames() : 0;
     }
     bool SealEndOfStream() noexcept {
-        if (!queue_) return false;
+        if (!queue_ || !queueActive_.load(std::memory_order_acquire)) return false;
         queue_->SealEndOfStream();
-        if (sourceReadyEvent_) SetEvent(sourceReadyEvent_);
         return true;
     }
     bool EndOfStreamSubmitted() const noexcept { return sink_.EndOfStreamSubmitted(); }
@@ -102,10 +102,11 @@ private:
     AudioCoreCoordinatorConfig config_{};
     AudioCoreGateToken token_{};
     std::unique_ptr<PcmQueue> queue_;
+    std::size_t queueCapacity_{};
+    std::atomic<bool> queueActive_{};
     std::optional<QueuedPcmSource> source_;
     BitPerfectVerifier verifier_{};
     WasapiExclusiveSink sink_{};
-    HANDLE sourceReadyEvent_{};
     std::uint64_t nextSequence_{};
     std::atomic<std::uint64_t> capturedFrames_{};
     std::atomic<std::uint64_t> droppedFrames_{};

@@ -11,11 +11,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cwctype>
+#include <deque>
 #include <fstream>
 #include <filesystem>
 #include <iostream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -72,18 +76,16 @@ bool WriteSelectedEndpointId(const std::wstring& id) {
 
 bool UseChineseUi() noexcept;
 
-// Enumerate active WASAPI render endpoints.
-// Returns a newline-delimited list of "id\tFriendlyName" entries.
+// Enumerate active WASAPI render endpoints into line entries ("id\tFriendlyName").
 // The first entry is always the system-default device (id = empty string).
-std::wstring BuildEndpointList() {
+std::vector<std::wstring> BuildEndpointLines() {
     const HRESULT coinit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool uninit = coinit == S_OK || coinit == S_FALSE;
 
-    std::wstring result;
-    // System default as first entry (empty id)
+    std::vector<std::wstring> lines;
     const bool chinese = UseChineseUi();
-    result += L"\t";
-    result += chinese ? L"系统默认设备" : L"System default device";
+    lines.push_back(std::wstring(L"\t") +
+                    (chinese ? L"系统默认设备" : L"System default device"));
 
     IMMDeviceEnumerator* enumerator{};
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
@@ -120,11 +122,7 @@ std::wstring BuildEndpointList() {
                 }
                 if (name.empty()) name = id;
 
-                result += L'\n';
-                result += id;
-                result += L'\t';
-                result += name;
-
+                lines.push_back(id + L'\t' + name);
                 device->Release();
             }
             collection->Release();
@@ -133,22 +131,94 @@ std::wstring BuildEndpointList() {
     }
 
     if (uninit) CoUninitialize();
-    return result;
+    return lines;
 }
 
 using namespace ammod::ipc;
+
+std::atomic<std::uint64_t> g_endpointListGeneration{1};
+
+std::vector<Message> BuildEndpointListMessages() {
+    const auto lines = BuildEndpointLines();
+    constexpr std::size_t kMaxPayloadChars = kEndpointListChars - 1u;
+    std::vector<std::wstring> payloads;
+    std::wstring current;
+    for (const auto& line : lines) {
+        if (line.size() > kMaxPayloadChars) continue;
+        const std::size_t extra = current.empty() ? line.size() : (1u + line.size());
+        if (!current.empty() && current.size() + extra > kMaxPayloadChars) {
+            payloads.push_back(std::move(current));
+            current.clear();
+        }
+        if (!current.empty()) current += L'\n';
+        current += line;
+    }
+    if (!current.empty()) payloads.push_back(std::move(current));
+    if (payloads.empty()) payloads.emplace_back();
+    if (payloads.size() > 255u) payloads.resize(255u);
+
+    const auto listGeneration = g_endpointListGeneration.fetch_add(1, std::memory_order_acq_rel);
+    const auto totalChunks = static_cast<std::uint8_t>(payloads.size());
+    std::vector<Message> messages;
+    messages.reserve(payloads.size());
+    for (std::size_t i = 0; i < payloads.size(); ++i) {
+        auto msg = NewMessage(MessageType::EndpointList, Role::Broker);
+        msg.senderPid = GetCurrentProcessId();
+        GetSystemTimeAsFileTime(&msg.timestampUtc);
+        msg.generation = listGeneration;
+        msg.chunkIndex = static_cast<std::uint8_t>(i);
+        msg.chunkCount = totalChunks;
+        wcsncpy_s(msg.detail, payloads[i].c_str(), _TRUNCATE);
+        messages.push_back(msg);
+    }
+    return messages;
+}
 
 struct Client {
     HANDLE pipe{};
     Role role{Role::Unknown};
     DWORD pid{};
+    HANDLE wakeEvent{};
+    std::mutex sendMutex;
+    std::deque<Message> outbound;
+
+    Client(HANDLE p, Role r, DWORD id) : pipe(p), role(r), pid(id) {
+        wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    ~Client() {
+        if (wakeEvent) CloseHandle(wakeEvent);
+    }
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
+
+    void Enqueue(const Message& message) {
+        {
+            std::lock_guard lock(sendMutex);
+            constexpr std::size_t kMaxOutbound = 256;
+            if (outbound.size() >= kMaxOutbound) {
+                outbound.pop_front();
+            }
+            outbound.push_back(message);
+        }
+        if (wakeEvent) SetEvent(wakeEvent);
+    }
+
+    bool PopOutbound(Message& out) {
+        std::lock_guard lock(sendMutex);
+        if (outbound.empty()) return false;
+        out = outbound.front();
+        outbound.pop_front();
+        return true;
+    }
 };
 
 std::mutex g_mutex;
 std::mutex g_logMutex;
 std::atomic<bool> g_shutdown{};
+HANDLE g_shutdownEvent{};
+HANDLE g_endpointRefreshEvent{};
 std::atomic<std::uint64_t> g_lastErrorDialogSignature{};
-std::vector<Client> g_clients;
+std::vector<std::shared_ptr<Client>> g_clients;
 Message g_status = [] {
     auto message = NewMessage(MessageType::StatusChanged, Role::Broker);
     message.state = RuntimeState::Off;
@@ -157,7 +227,113 @@ Message g_status = [] {
 
 void Log(const std::wstring& text);
 void Broadcast(const Message& message, HANDLE source);
+void BroadcastToRole(const Message& message, Role role);
 std::vector<DWORD> FindProcesses(const wchar_t* executableName);
+
+void RequestShutdown() noexcept {
+    g_shutdown.store(true, std::memory_order_release);
+    if (g_shutdownEvent) SetEvent(g_shutdownEvent);
+}
+
+class EndpointNotificationClient final : public IMMNotificationClient {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IMMNotificationClient)) {
+            *object = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG remaining = --references_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
+        SignalRefresh();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
+        SignalRefresh();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+        SignalRefresh();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && (role == eConsole || role == eMultimedia)) {
+            SignalRefresh();
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY key) override {
+        if (key.fmtid == PKEY_Device_FriendlyName.fmtid && key.pid == PKEY_Device_FriendlyName.pid) {
+            SignalRefresh();
+        }
+        return S_OK;
+    }
+
+private:
+    ~EndpointNotificationClient() = default;
+    static void SignalRefresh() noexcept {
+        if (g_endpointRefreshEvent) SetEvent(g_endpointRefreshEvent);
+    }
+    std::atomic<ULONG> references_{1};
+};
+
+DWORD WINAPI EndpointWatcherThread(void*) {
+    const HRESULT coinit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninit = coinit == S_OK || coinit == S_FALSE;
+
+    IMMDeviceEnumerator* enumerator{};
+    EndpointNotificationClient* notifyClient{};
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                   CLSCTX_INPROC_SERVER, __uuidof(IMMDeviceEnumerator),
+                                   reinterpret_cast<void**>(&enumerator))) && enumerator) {
+        notifyClient = new (std::nothrow) EndpointNotificationClient();
+        if (notifyClient) {
+            if (FAILED(enumerator->RegisterEndpointNotificationCallback(notifyClient))) {
+                notifyClient->Release();
+                notifyClient = nullptr;
+            }
+        }
+    }
+
+    HANDLE handles[2] = {g_shutdownEvent, g_endpointRefreshEvent};
+    while (!g_shutdown.load(std::memory_order_acquire)) {
+        const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+        if (wait == WAIT_OBJECT_0 + 1) {
+            // Coalesce bursty PnP notifications (e.g. USB DAC arrival/removal).
+            while (!g_shutdown.load(std::memory_order_acquire)) {
+                const DWORD coalesce = WaitForMultipleObjects(2, handles, FALSE, 150);
+                if (coalesce == WAIT_OBJECT_0) break;
+                if (coalesce == WAIT_TIMEOUT) break;
+            }
+            if (g_shutdown.load(std::memory_order_acquire)) break;
+            const auto messages = BuildEndpointListMessages();
+            Log(L"endpoint topology changed; broadcasting chunks=" +
+                std::to_wstring(messages.size()));
+            for (const auto& msg : messages) {
+                BroadcastToRole(msg, Role::Ui);
+                BroadcastToRole(msg, Role::Controller);
+            }
+        }
+    }
+
+    if (enumerator && notifyClient) {
+        enumerator->UnregisterEndpointNotificationCallback(notifyClient);
+    }
+    if (notifyClient) notifyClient->Release();
+    if (enumerator) enumerator->Release();
+    if (uninit) CoUninitialize();
+    return 0;
+}
 
 bool UseChineseUi() noexcept {
     const LANGID language = GetUserDefaultUILanguage();
@@ -353,8 +529,11 @@ void ShowErrorDialogAsync(ErrorCategory error, HRESULT result,
         TASKDIALOG_BUTTON buttons[]{{IDOK, button}};
         TASKDIALOGCONFIG dialog{};
         dialog.cbSize = sizeof(dialog);
-        dialog.hwndParent = owner;
-        dialog.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT;
+        // Do not pass AppleMusic.exe's cross-process HWND as hwndParent, which
+        // attaches Win32 input queues across processes. Pass it only in
+        // lpCallbackData so ErrorDialogCallback can center over Apple Music.
+        dialog.hwndParent = nullptr;
+        dialog.dwFlags = TDF_SIZE_TO_CONTENT;
         dialog.pszWindowTitle = L"AMExclusive";
         dialog.pszMainIcon = TD_ERROR_ICON;
         dialog.pszMainInstruction = mainInstruction;
@@ -363,11 +542,10 @@ void ShowErrorDialogAsync(ErrorCategory error, HRESULT result,
         dialog.pButtons = buttons;
         dialog.nDefaultButton = IDOK;
         dialog.pfCallback = ErrorDialogCallback;
-        dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(dialog.hwndParent);
+        dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(owner);
         Log(L"error dialog show error=" +
             std::to_wstring(static_cast<unsigned>(error)) +
-            L" parent=" + std::to_wstring(reinterpret_cast<std::uintptr_t>(dialog.hwndParent)));
-        if (dialog.hwndParent) SetForegroundWindow(dialog.hwndParent);
+            L" anchor=" + std::to_wstring(reinterpret_cast<std::uintptr_t>(owner)));
         int pressed{};
         const HRESULT hr = TaskDialogIndirect(&dialog, &pressed, nullptr, nullptr);
         Log(L"error dialog closed hr=" + std::to_wstring(hr) +
@@ -376,8 +554,8 @@ void ShowErrorDialogAsync(ErrorCategory error, HRESULT result,
             // Extremely old/unusual Common Controls configurations may not
             // expose TaskDialog. Keep a final fallback rather than losing a
             // user-visible exclusive-output error entirely.
-            MessageBoxW(dialog.hwndParent, text.c_str(), title,
-                        MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+            MessageBoxW(nullptr, text.c_str(), title,
+                        MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
         }
         if (previousDpi) SetThreadDpiAwarenessContext(previousDpi);
     }).detach();
@@ -430,12 +608,24 @@ std::filesystem::path ProcessImagePath(DWORD pid) {
     return path;
 }
 
+bool IsVerifiedAppleMusicDir(const std::filesystem::path& imagePath,
+                             const wchar_t* expectedExe) {
+    if (imagePath.empty()) return false;
+    if (_wcsicmp(imagePath.filename().c_str(), expectedExe) != 0) return false;
+    const auto dir = imagePath.parent_path();
+    std::error_code ec;
+    // Verify the executable resides alongside Apple Music's paired binaries
+    // rather than an unrelated process with a spoofed filename.
+    return std::filesystem::exists(dir / L"AppleMusic.exe", ec) &&
+           std::filesystem::exists(dir / L"AMPLibraryAgent.exe", ec);
+}
+
 bool IsAppleMusicProcess(DWORD pid) {
-    return !ProcessImagePath(pid).empty();
+    return IsVerifiedAppleMusicDir(ProcessImagePath(pid), L"AppleMusic.exe");
 }
 
 bool IsAppleMusicAgentProcess(DWORD pid) {
-    return !ProcessImagePath(pid).empty();
+    return IsVerifiedAppleMusicDir(ProcessImagePath(pid), L"AMPLibraryAgent.exe");
 }
 
 std::filesystem::path BrokerIniPath() {
@@ -490,13 +680,13 @@ DWORD WINAPI ProcessWatcher(void*) {
             if (hostState == WAIT_OBJECT_0) {
                 Log(L"companion exit: bound AppleMusic host terminated pid=" +
                     std::to_wstring(boundHostPid));
-                g_shutdown.store(true);
+                RequestShutdown();
                 break;
             }
             if (hostState == WAIT_FAILED) {
                 Log(L"companion exit: bound AppleMusic host wait failed pid=" +
                     std::to_wstring(boundHostPid));
-                g_shutdown.store(true);
+                RequestShutdown();
                 break;
             }
         }
@@ -523,7 +713,7 @@ DWORD WINAPI ProcessWatcher(void*) {
             }
             if (!boundHostProcess && GetTickCount64() >= bindDeadline) {
                 Log(L"companion exit: no AppleMusic host appeared within startup grace");
-                g_shutdown.store(true);
+                RequestShutdown();
                 break;
             }
         } else {
@@ -573,13 +763,13 @@ DWORD WINAPI ProcessWatcher(void*) {
             if (wait == WAIT_OBJECT_0) {
                 Log(L"companion exit: bound AppleMusic host terminated pid=" +
                     std::to_wstring(boundHostPid));
-                g_shutdown.store(true);
+                RequestShutdown();
                 break;
             }
             if (wait == WAIT_FAILED) {
                 Log(L"companion exit: bound AppleMusic host wait failed pid=" +
                     std::to_wstring(boundHostPid));
-                g_shutdown.store(true);
+                RequestShutdown();
                 break;
             }
         } else {
@@ -611,15 +801,17 @@ void RemoveClient(HANDLE pipe) {
         std::lock_guard lock(g_mutex);
         Role removedRole = Role::Unknown;
         for (const auto& client : g_clients) {
-            if (client.pipe == pipe) {
-                removedRole = client.role;
+            if (client->pipe == pipe) {
+                removedRole = client->role;
                 break;
             }
         }
-        std::erase_if(g_clients, [pipe](const Client& client) { return client.pipe == pipe; });
+        std::erase_if(g_clients, [pipe](const std::shared_ptr<Client>& client) {
+            return client->pipe == pipe;
+        });
         if (removedRole == Role::Agent) {
             const bool anyAgent = std::any_of(g_clients.begin(), g_clients.end(),
-                [](const Client& client) { return client.role == Role::Agent; });
+                [](const std::shared_ptr<Client>& client) { return client->role == Role::Agent; });
             if (!anyAgent) {
                 const bool failedWhileRunning = g_status.enabledIntent &&
                     (g_status.state == RuntimeState::Requested ||
@@ -646,64 +838,35 @@ void RemoveClient(HANDLE pipe) {
     if (showError) ShowErrorDialogAsync(status.error, status.hresult, status.generation);
 }
 
-std::vector<std::pair<HANDLE, DWORD>> SnapshotTargets(HANDLE source) {
-    std::vector<std::pair<HANDLE, DWORD>> targets;
-    std::lock_guard lock(g_mutex);
-    auto append = [&](const Client& client) {
-        HANDLE duplicate{};
-        if (DuplicateHandle(GetCurrentProcess(), client.pipe, GetCurrentProcess(), &duplicate,
-                            0, FALSE, DUPLICATE_SAME_ACCESS)) {
-            targets.emplace_back(duplicate, client.pid);
-        }
-    };
-    if (source) {
-        for (const auto& client : g_clients) if (client.pipe == source) append(client);
-    }
-    for (const auto& client : g_clients) if (client.pipe != source) append(client);
-    return targets;
-}
-
 void Broadcast(const Message& message, HANDLE source = nullptr) {
-    auto targets = SnapshotTargets(source);
-    for (std::size_t index = 0; index < targets.size(); ++index) {
-        const auto [pipe, pid] = targets[index];
-        if (index == 0 && source) {
-            Log(L"source reply begin pid=" + std::to_wstring(pid));
-            const bool written = WriteMessage(pipe, message);
-            Log(L"source reply complete pid=" + std::to_wstring(pid) +
-                L" ok=" + std::to_wstring(written));
-            CloseHandle(pipe);
-        } else {
-            std::thread([pipe, pid, message] {
-                Log(L"async broadcast begin pid=" + std::to_wstring(pid));
-                const bool written = WriteMessage(pipe, message);
-                Log(L"async broadcast complete pid=" + std::to_wstring(pid) +
-                    L" ok=" + std::to_wstring(written));
-                CloseHandle(pipe);
-            }).detach();
+    std::vector<std::shared_ptr<Client>> targets;
+    {
+        std::lock_guard lock(g_mutex);
+        targets.reserve(g_clients.size());
+        if (source) {
+            for (const auto& client : g_clients) {
+                if (client->pipe == source) targets.push_back(client);
+            }
         }
+        for (const auto& client : g_clients) {
+            if (client->pipe != source) targets.push_back(client);
+        }
+    }
+    for (const auto& client : targets) {
+        client->Enqueue(message);
     }
 }
 
 void BroadcastToRole(const Message& message, Role role) {
-    std::vector<std::pair<HANDLE, DWORD>> targets;
+    std::vector<std::shared_ptr<Client>> targets;
     {
         std::lock_guard lock(g_mutex);
         for (const auto& client : g_clients) {
-            if (client.role != role) continue;
-            HANDLE duplicate{};
-            if (DuplicateHandle(GetCurrentProcess(), client.pipe, GetCurrentProcess(), &duplicate,
-                                0, FALSE, DUPLICATE_SAME_ACCESS)) {
-                targets.emplace_back(duplicate, client.pid);
-            }
+            if (client->role == role) targets.push_back(client);
         }
     }
-    for (const auto& [pipe, pid] : targets) {
-        const bool written = WriteMessage(pipe, message);
-        Log(L"role relay pid=" + std::to_wstring(pid) +
-            L" role=" + std::to_wstring(static_cast<unsigned>(role)) +
-            L" ok=" + std::to_wstring(written));
-        CloseHandle(pipe);
+    for (const auto& client : targets) {
+        client->Enqueue(message);
     }
 }
 
@@ -820,7 +983,7 @@ void HandleMessage(const Message& incoming, HANDLE source) {
                 // for the next naturally opened song.
                 g_status.enabledIntent = persistedIntent;
                 g_status.state = RuntimeState::WaitingForStream;
-                showError = (incoming.error != ErrorCategory::DeviceInUse);
+                showError = true;
             } else {
                 g_status.enabledIntent = 0;
                 g_status.state = RuntimeState::Off;
@@ -834,18 +997,15 @@ void HandleMessage(const Message& incoming, HANDLE source) {
         GetSystemTimeAsFileTime(&g_status.timestampUtc);
         status = g_status;
     }
-    // For SetEndpoint: also relay to Agent so it can apply the new endpoint
-    // on the next song boundary (same as SetHardwareBuffer pattern).
-    if (incoming.type == MessageType::SetEndpoint) {
-        BroadcastToRole(status, Role::Agent);
-    }
+    // Broadcast delivers StatusChanged (including updated selectedEndpointId and
+    // hardwareBufferMs) in strict FIFO order to all clients (UI and Agent).
     Broadcast(status, source);
     if (showError) ShowErrorDialogAsync(status.error, status.hresult, status.generation);
 }
 
 void ClientThread(HANDLE pipe) {
     Message hello{};
-    if (!ReadMessage(pipe, hello) || hello.type != MessageType::Hello) {
+    if (!ReadMessageTimeout(pipe, hello, 5000) || hello.type != MessageType::Hello) {
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
         return;
@@ -859,22 +1019,21 @@ void ClientThread(HANDLE pipe) {
     }
     Log(L"hello role=" + std::to_wstring(static_cast<unsigned>(hello.role)) +
         L" pid=" + std::to_wstring(hello.senderPid));
+    auto client = std::make_shared<Client>(pipe, hello.role, hello.senderPid);
     Message initialStatus{};
     bool publishAgentBoundary = false;
     {
         std::lock_guard lock(g_mutex);
         const bool knownAgentPid = hello.role == Role::Agent &&
-            std::any_of(g_clients.begin(), g_clients.end(), [&](const Client& client) {
-                return client.role == Role::Agent && client.pid == hello.senderPid;
+            std::any_of(g_clients.begin(), g_clients.end(), [&](const std::shared_ptr<Client>& existing) {
+                return existing->role == Role::Agent && existing->pid == hello.senderPid;
             });
         if (hello.role == Role::Agent && !knownAgentPid) {
             // Runtime state is process-scoped. A newly spawned Agent must never
             // inherit Active/Initializing from a dead predecessor merely because
             // the broker is intentionally long-lived. Preserve the persisted
             // exclusive intent, but reset ownership to WaitingForStream until the
-            // new Agent publishes its own lifecycle. This keeps direct-track UI
-            // fencing from treating a cold first-play as a switch away from an
-            // imaginary old owner.
+            // new Agent publishes its own lifecycle.
             ++g_status.generation;
             g_status.state = g_status.enabledIntent
                 ? RuntimeState::WaitingForStream : RuntimeState::Off;
@@ -884,13 +1043,17 @@ void ClientThread(HANDLE pipe) {
             GetSystemTimeAsFileTime(&g_status.timestampUtc);
             publishAgentBoundary = true;
         }
-        g_clients.push_back({pipe, hello.role, hello.senderPid});
+        g_clients.push_back(client);
         initialStatus = g_status;
     }
+
+    HANDLE writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     auto ack = NewMessage(MessageType::HelloAck, Role::Broker);
     ack.generation = initialStatus.generation;
     Log(L"write hello ack pid=" + std::to_wstring(hello.senderPid));
-    if (!WriteMessage(pipe, ack) || !WriteMessage(pipe, initialStatus)) {
+    if (!WriteMessageOverlapped(pipe, ack, writeEvent) ||
+        !WriteMessageOverlapped(pipe, initialStatus, writeEvent)) {
+        if (writeEvent) CloseHandle(writeEvent);
         RemoveClient(pipe);
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
@@ -899,37 +1062,56 @@ void ClientThread(HANDLE pipe) {
     Log(L"hello complete pid=" + std::to_wstring(hello.senderPid));
     if (publishAgentBoundary) Broadcast(initialStatus, nullptr);
 
-    // Send UI clients an initial device list so the ComboBox can populate
-    // without waiting for user interaction.
+    // Send UI clients an initial chunked device list so the ComboBox can
+    // populate without waiting for user interaction.
     if (hello.role == Role::Ui || hello.role == Role::Controller) {
-        const auto list = BuildEndpointList();
-        auto listMsg = NewMessage(MessageType::EndpointList, Role::Broker);
-        listMsg.senderPid = GetCurrentProcessId();
-        GetSystemTimeAsFileTime(&listMsg.timestampUtc);
-        wcsncpy_s(listMsg.detail, list.c_str(), _TRUNCATE);
-        Log(L"sending endpoint list to UI pid=" + std::to_wstring(hello.senderPid));
-        WriteMessage(pipe, listMsg);
+        const auto listMessages = BuildEndpointListMessages();
+        Log(L"sending endpoint list to UI pid=" + std::to_wstring(hello.senderPid) +
+            L" chunks=" + std::to_wstring(listMessages.size()));
+        for (const auto& listMsg : listMessages) {
+            client->Enqueue(listMsg);
+        }
     }
 
-    Message incoming{};
-    for (;;) {
-        if (!ReadMessageTimeout(pipe, incoming, 250)) {
-            if (GetLastError() == ERROR_TIMEOUT) continue;
-            break;
+    AsyncMessageReader reader(pipe);
+    if (reader.IsValid() && client->wakeEvent) {
+        HANDLE waitHandles[3] = {reader.Event(), client->wakeEvent, g_shutdownEvent};
+        const DWORD handleCount = g_shutdownEvent ? 3u : 2u;
+        bool alive = true;
+        while (alive && !g_shutdown.load(std::memory_order_acquire)) {
+            // Drain all queued outbound messages in strict FIFO order.
+            Message outbound{};
+            while (client->PopOutbound(outbound)) {
+                if (!WriteMessageOverlapped(pipe, outbound, writeEvent)) {
+                    alive = false;
+                    break;
+                }
+            }
+            if (!alive) break;
+
+            // Process any ready inbound message or arm overlapped ReadFile.
+            Message incoming{};
+            const auto poll = reader.Poll(incoming);
+            if (poll == ReadPollResult::Disconnected) break;
+            if (poll == ReadPollResult::MessageReady) {
+                if (incoming.type == MessageType::Goodbye) break;
+                if (incoming.type == MessageType::GetStatus) {
+                    PublishStatus(pipe);
+                    for (const auto& listMsg : BuildEndpointListMessages()) {
+                        client->Enqueue(listMsg);
+                    }
+                } else {
+                    HandleMessage(incoming, pipe);
+                }
+                continue;
+            }
+
+            const DWORD wait = WaitForMultipleObjects(handleCount, waitHandles, FALSE, INFINITE);
+            if (wait == WAIT_OBJECT_0 + 2 || wait == WAIT_FAILED) break;
         }
-        if (incoming.type == MessageType::Goodbye) break;
-        if (incoming.type == MessageType::GetStatus) {
-            PublishStatus(pipe);
-            const auto list = BuildEndpointList();
-            auto listMsg = NewMessage(MessageType::EndpointList, Role::Broker);
-            listMsg.senderPid = GetCurrentProcessId();
-            GetSystemTimeAsFileTime(&listMsg.timestampUtc);
-            wcsncpy_s(listMsg.detail, list.c_str(), _TRUNCATE);
-            WriteMessage(pipe, listMsg);
-        } else {
-            HandleMessage(incoming, pipe);
-        }
+        reader.CancelAndWait();
     }
+    if (writeEvent) CloseHandle(writeEvent);
     RemoveClient(pipe);
     DisconnectNamedPipe(pipe);
     CloseHandle(pipe);
@@ -970,33 +1152,28 @@ int wmain() {
         return 2;
     }
     std::wcout << L"Broker ready: " << pipeName << L'\n';
+    g_shutdownEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_endpointRefreshEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_shutdownEvent || !g_endpointRefreshEvent) {
+        CloseHandle(instanceMutex);
+        return 4;
+    }
     if (HANDLE watcher = CreateThread(nullptr, 0, ProcessWatcher, nullptr, 0, nullptr)) {
         CloseHandle(watcher);
     } else {
         return 4;
     }
+    if (HANDLE endpointWatcher = CreateThread(nullptr, 0, EndpointWatcherThread, nullptr, 0, nullptr)) {
+        CloseHandle(endpointWatcher);
+    }
 
-    while (!g_shutdown.load()) {
+    while (!g_shutdown.load(std::memory_order_acquire)) {
         HANDLE pipe = CreateNamedPipeW(
-            pipeName.c_str(), PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT,
-            8, 64 * 1024, 64 * 1024, 0, security.Attributes());
+            pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES, 64 * 1024, 64 * 1024, 0, security.Attributes());
         if (pipe == INVALID_HANDLE_VALUE) return 3;
-        bool connected = false;
-        while (!g_shutdown.load()) {
-            if (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
-                connected = true;
-                break;
-            }
-            if (GetLastError() != ERROR_PIPE_LISTENING) break;
-            Sleep(50);
-        }
-        if (!connected) {
-            CloseHandle(pipe);
-            continue;
-        }
-        DWORD pipeMode = PIPE_READMODE_MESSAGE | PIPE_WAIT;
-        if (!SetNamedPipeHandleState(pipe, &pipeMode, nullptr, nullptr)) {
+        if (!ConnectPipeOverlapped(pipe, g_shutdownEvent)) {
             CloseHandle(pipe);
             continue;
         }

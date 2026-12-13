@@ -14,44 +14,35 @@ AudioCoreCoordinator::~AudioCoreCoordinator() {
 
 HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) noexcept {
     // Enable may follow a runtime-side retirement that already closed this
-    // coordinator. Keep Disable() as the safety boundary, but make the no-op
-    // case cheap so one Apple graph transition cannot multiply Stop/Close
-    // work through Runtime -> Coordinator -> Sink layers.
-    const bool canKeepSink = sink_.State() == WasapiSinkState::Running &&
-        config_.sink.endpointId == config.sink.endpointId &&
-        config_.sink.format.sampleRate == config.sink.format.sampleRate &&
-        config_.sink.format.channels == config.sink.format.channels &&
-        config_.sink.format.validBits == config.sink.format.validBits &&
-        config_.sink.format.containerBits == config.sink.format.containerBits;
+    // coordinator. Keep Disable() as the safety boundary, but reuse the active
+    // hardware session when format, buffer period, and resolved endpoint match.
+    const bool canKeepSink = sink_.CanReuseRunning(config.sink);
     Disable(canKeepSink);
     if (!IsValidFormat(config.sink.format) || config.queueCapacity == 0 ||
         config.mediaGeneration == 0) {
         return E_INVALIDARG;
     }
 
-    sourceReadyEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!sourceReadyEvent_) return HRESULT_FROM_WIN32(GetLastError());
-
     gate_.SetUiEnabled(true);
     const auto token = gate_.BeginCapture();
     if (!token) {
         gate_.SetUiEnabled(false);
-        CloseHandle(sourceReadyEvent_);
-        sourceReadyEvent_ = nullptr;
         return E_UNEXPECTED;
     }
 
     try {
-        queue_ = std::make_unique<PcmQueue>(config.queueCapacity);
+        if (!queue_ || queueCapacity_ != config.queueCapacity) {
+            queue_ = std::make_unique<PcmQueue>(config.queueCapacity);
+            queueCapacity_ = config.queueCapacity;
+        } else {
+            queue_->Clear();
+        }
+        config_ = config;
     } catch (const std::bad_alloc&) {
         gate_.SetUiEnabled(false);
-        CloseHandle(sourceReadyEvent_);
-        sourceReadyEvent_ = nullptr;
         return E_OUTOFMEMORY;
     }
 
-    config_ = config;
-    config_.sink.sourceReadyEvent = sourceReadyEvent_;
     token_ = *token;
     nextSequence_ = 0;
     verifier_.Reset(config_.sink.format, config_.mediaGeneration);
@@ -61,13 +52,14 @@ HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) n
             ? &verifier_ : nullptr;
     source_.emplace(*queue_, config_.sink.format, config_.mediaGeneration,
                     verifier, config_.mappingPolicy);
+    queueActive_.store(true, std::memory_order_release);
     capturedFrames_.store(0, std::memory_order_release);
     droppedFrames_.store(0, std::memory_order_release);
     return S_OK;
 }
 
 void AudioCoreCoordinator::Disable(bool keepSinkRunning) noexcept {
-    if (!gate_.UiEnabled() && !queue_ && !source_ && !sourceReadyEvent_ &&
+    if (!gate_.UiEnabled() && !queueActive_.load(std::memory_order_acquire) && !source_ &&
         sink_.State() != WasapiSinkState::Running) {
         return;
     }
@@ -77,22 +69,21 @@ void AudioCoreCoordinator::Disable(bool keepSinkRunning) noexcept {
     // safe under the SPSC contract.
     outputGate_.Reset();
     gate_.SetUiEnabled(false);
-    if (sourceReadyEvent_) SetEvent(sourceReadyEvent_);
+    queueActive_.store(false, std::memory_order_release);
     if (keepSinkRunning && sink_.State() == WasapiSinkState::Running) {
+        // Deterministically wait for any in-flight RenderOneBuffer() to exit
+        // before destroying source_ and clearing queue_.
         sink_.DetachSource();
-        Sleep(15);
     } else {
         sink_.Stop();
     }
     // Keep sink_ open so that the existing WASAPI exclusive hardware session
     // can be reused seamlessly if the next generation has the same format & endpoint.
+    // Keep queue_ allocated across generations to avoid 4+ MB reallocation churn
+    // on every track change and seek; Clear() empties it after both producer and
+    // consumer are quiesced.
     source_.reset();
     if (queue_) queue_->Clear();
-    queue_.reset();
-    if (sourceReadyEvent_) {
-        CloseHandle(sourceReadyEvent_);
-        sourceReadyEvent_ = nullptr;
-    }
     token_ = {};
     nextSequence_ = 0;
 }
@@ -100,10 +91,6 @@ void AudioCoreCoordinator::Disable(bool keepSinkRunning) noexcept {
 bool AudioCoreCoordinator::PushResult(bool pushed, std::uint32_t frames) noexcept {
     if (pushed) {
         capturedFrames_.fetch_add(frames, std::memory_order_relaxed);
-        // The producer notification exists only to restart a sink that had to
-        // stop for source starvation. Signaling it for every healthy P0 block
-        // needlessly wakes the real-time render thread at producer cadence.
-        if (sourceReadyEvent_ && sink_.WaitingForSource()) SetEvent(sourceReadyEvent_);
     } else {
         droppedFrames_.fetch_add(frames, std::memory_order_relaxed);
         gate_.Fail(token_);

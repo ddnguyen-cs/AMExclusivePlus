@@ -15,6 +15,27 @@ namespace {
 
 constexpr REFERENCE_TIME kReferenceTimePerSecond = 10000000;
 constexpr REFERENCE_TIME kDefaultPeriod = 200000; // 20 ms
+constexpr ULONGLONG kDeviceInUseRetryBudgetMs = 450;
+
+class ScopedComInit final {
+public:
+    ScopedComInit() noexcept {
+        hr_ = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        initialized_ = (hr_ == S_OK || hr_ == S_FALSE);
+    }
+    ~ScopedComInit() {
+        if (initialized_) CoUninitialize();
+    }
+    ScopedComInit(const ScopedComInit&) = delete;
+    ScopedComInit& operator=(const ScopedComInit&) = delete;
+
+    HRESULT Result() const noexcept { return hr_; }
+    bool Usable() const noexcept { return SUCCEEDED(hr_) || hr_ == RPC_E_CHANGED_MODE; }
+
+private:
+    HRESULT hr_{E_FAIL};
+    bool initialized_{};
+};
 
 void Release(IUnknown*& value) noexcept {
     if (value) value->Release();
@@ -40,33 +61,94 @@ WasapiExclusiveSink::~WasapiExclusiveSink() {
     Close();
 }
 
-HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
-    bool canReuse = false;
-    const auto currentState = state_.load(std::memory_order_acquire);
-    if ((currentState == WasapiSinkState::Open || currentState == WasapiSinkState::Running) &&
-        client_ != nullptr && render_ != nullptr && device_ != nullptr &&
-        config_.endpointId == config.endpointId &&
-        config_.format.sampleRate == config.format.sampleRate &&
-        config_.format.channels == config.format.channels &&
-        config_.format.encoding == config.format.encoding &&
-        config_.periodFrames == config.periodFrames) {
-        const auto candidateCount = config.formatCandidateCount == 0
-            ? 1u : config.formatCandidateCount;
-        for (std::uint32_t index = 0; index < candidateCount && index < kMaxFormatCandidates; ++index) {
-            const auto& candidate = config.formatCandidateCount == 0
-                ? config.format : config.formatCandidates[index];
-            if (config_.format.validBits == candidate.validBits &&
-                config_.format.containerBits == candidate.containerBits) {
-                canReuse = true;
-                break;
-            }
+bool WasapiExclusiveSink::IsRenderThreadAlive() const noexcept {
+    return renderThread_ != nullptr && WaitForSingleObject(renderThread_, 0) == WAIT_TIMEOUT;
+}
+
+bool WasapiExclusiveSink::MatchesActiveFormatCandidate(
+    const WasapiSinkConfig& config) const noexcept {
+    if (activeFormat_.sampleRate != config.format.sampleRate ||
+        activeFormat_.channels != config.format.channels ||
+        activeFormat_.encoding != config.format.encoding ||
+        config_.periodFrames != config.periodFrames) {
+        return false;
+    }
+    const auto candidateCount = config.formatCandidateCount == 0
+        ? 1u : config.formatCandidateCount;
+    for (std::uint32_t index = 0; index < candidateCount && index < kMaxFormatCandidates; ++index) {
+        const auto& candidate = config.formatCandidateCount == 0
+            ? config.format : config.formatCandidates[index];
+        if (activeFormat_.validBits == candidate.validBits &&
+            activeFormat_.containerBits == candidate.containerBits) {
+            return true;
         }
     }
+    return false;
+}
+
+bool WasapiExclusiveSink::MatchesResolvedEndpoint(
+    const std::wstring& requestedEndpointId) const noexcept {
+    if (endpointId_.empty()) return false;
+    if (!requestedEndpointId.empty()) {
+        return endpointId_ == requestedEndpointId;
+    }
+    if (!enumerator_) return false;
+    IMMDevice* defaultDevice{};
+    if (FAILED(enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &defaultDevice)) ||
+        !defaultDevice) {
+        return false;
+    }
+    LPWSTR devId{};
+    bool matches = false;
+    if (SUCCEEDED(defaultDevice->GetId(&devId)) && devId) {
+        matches = (endpointId_ == devId);
+        CoTaskMemFree(devId);
+    }
+    defaultDevice->Release();
+    return matches;
+}
+
+bool WasapiExclusiveSink::CanReuseRunning(const WasapiSinkConfig& config) const noexcept {
+    return state_.load(std::memory_order_acquire) == WasapiSinkState::Running &&
+        IsRenderThreadAlive() && client_ != nullptr && render_ != nullptr && device_ != nullptr &&
+        MatchesActiveFormatCandidate(config) && MatchesResolvedEndpoint(config.endpointId);
+}
+
+void WasapiExclusiveSink::DetachSource() noexcept {
+    sourceDetaching_.store(true, std::memory_order_seq_cst);
+    source_.store(nullptr, std::memory_order_seq_cst);
+    while (sourceReaderDepth_.load(std::memory_order_seq_cst) != 0) {
+        if (sourceDrainedEvent_) {
+            WaitForSingleObject(sourceDrainedEvent_, 2);
+        } else {
+            SwitchToThread();
+        }
+    }
+    sourceDetaching_.store(false, std::memory_order_release);
+}
+
+HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
+    ScopedComInit comInit;
+    if (!comInit.Usable()) {
+        RecordError(comInit.Result());
+        NotifyLifecycle(WasapiSinkLifecycleEvent::OpenExit, comInit.Result());
+        return comInit.Result();
+    }
+
+    const auto currentState = state_.load(std::memory_order_acquire);
+    const bool threadValidForReuse =
+        currentState == WasapiSinkState::Open ||
+        (currentState == WasapiSinkState::Running && IsRenderThreadAlive());
+    bool canReuse = threadValidForReuse &&
+        client_ != nullptr && render_ != nullptr && device_ != nullptr &&
+        MatchesActiveFormatCandidate(config) &&
+        MatchesResolvedEndpoint(config.endpointId);
 
     if (canReuse) {
-        const auto activeFormat = config_.format;
-        config_ = config;
-        config_.format = activeFormat;
+        // Do not mutate hardware/render-thread-read fields while Running.
+        // Only update control-plane callback pointers and reset per-generation stats.
+        config_.lifecycleContext = config.lifecycleContext;
+        config_.onLifecycle = config.onLifecycle;
         NotifyLifecycle(WasapiSinkLifecycleEvent::OpenEnter, S_OK);
         submittedFrames_.store(0, std::memory_order_release);
         submittedBuffers_.store(0, std::memory_order_release);
@@ -76,8 +158,6 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
         getBufferFailures_.store(0, std::memory_order_release);
         releaseBufferFailures_.store(0, std::memory_order_release);
         lastError_.store(S_OK, std::memory_order_release);
-        waitingForSource_.store(false, std::memory_order_release);
-        resumeBlocked_.store(false, std::memory_order_release);
         endOfStreamSubmitted_.store(false, std::memory_order_release);
         if (currentState == WasapiSinkState::Open && client_) {
             const HRESULT resetHr = client_->Reset();
@@ -92,7 +172,14 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     }
 
     Close();
-    config_ = config;
+    try {
+        config_ = config;
+    } catch (const std::bad_alloc&) {
+        RecordError(E_OUTOFMEMORY);
+        NotifyLifecycle(WasapiSinkLifecycleEvent::OpenExit, E_OUTOFMEMORY);
+        return E_OUTOFMEMORY;
+    }
+    activeFormat_ = config_.format;
     NotifyLifecycle(WasapiSinkLifecycleEvent::OpenEnter, S_OK);
     submittedFrames_.store(0, std::memory_order_release);
     submittedBuffers_.store(0, std::memory_order_release);
@@ -102,8 +189,6 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     getBufferFailures_.store(0, std::memory_order_release);
     releaseBufferFailures_.store(0, std::memory_order_release);
     lastError_.store(S_OK, std::memory_order_release);
-    waitingForSource_.store(false, std::memory_order_release);
-    resumeBlocked_.store(false, std::memory_order_release);
     endOfStreamSubmitted_.store(false, std::memory_order_release);
     const auto candidateCount = config_.formatCandidateCount == 0
         ? 1u : config_.formatCandidateCount;
@@ -124,14 +209,6 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
         }
     }
 
-    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (SUCCEEDED(apartment)) comInitialized_ = true;
-    else if (apartment != RPC_E_CHANGED_MODE) {
-        RecordError(apartment);
-        NotifyLifecycle(WasapiSinkLifecycleEvent::OpenExit, apartment);
-        return apartment;
-    }
-
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
                                   __uuidof(IMMDeviceEnumerator),
                                   reinterpret_cast<void**>(&enumerator_));
@@ -146,42 +223,45 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
             }
         }
         if (SUCCEEDED(hr) && device_) {
-            LPWSTR devId{};
-            if (SUCCEEDED(device_->GetId(&devId)) && devId) {
-                endpointId_ = devId;
-                CoTaskMemFree(devId);
-            }
-            IPropertyStore* props{};
-            if (SUCCEEDED(device_->OpenPropertyStore(STGM_READ, &props)) && props) {
-                PROPVARIANT var;
-                PropVariantInit(&var);
-                if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var)) &&
-                    var.vt == VT_LPWSTR && var.pwszVal) {
-                    endpointName_ = var.pwszVal;
+            try {
+                LPWSTR devId{};
+                if (SUCCEEDED(device_->GetId(&devId)) && devId) {
+                    endpointId_ = devId;
+                    CoTaskMemFree(devId);
                 }
-                PropVariantClear(&var);
-                props->Release();
+                IPropertyStore* props{};
+                if (SUCCEEDED(device_->OpenPropertyStore(STGM_READ, &props)) && props) {
+                    PROPVARIANT var;
+                    PropVariantInit(&var);
+                    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var)) &&
+                        var.vt == VT_LPWSTR && var.pwszVal) {
+                        endpointName_ = var.pwszVal;
+                    }
+                    PropVariantClear(&var);
+                    props->Release();
+                }
+            } catch (const std::bad_alloc&) {
+                hr = E_OUTOFMEMORY;
             }
         }
     }
     if (SUCCEEDED(hr)) {
         // USB DACs and kernel audio endpoints often require 20-150ms to release
-        // exclusive mode from the preceding track. Retry on AUDCLNT_E_DEVICE_IN_USE.
-        for (std::uint32_t retry = 0; retry < 6; ++retry) {
-            hr = ActivateClient();
-            if (SUCCEEDED(hr)) hr = InitializeClient();
-            if (hr != AUDCLNT_E_DEVICE_IN_USE) break;
+        // exclusive mode from the preceding track. Share one bounded retry budget
+        // across activation and initialization so a genuinely busy device does not
+        // stall the worker thread for multiple seconds.
+        const ULONGLONG retryDeadline = GetTickCount64() + kDeviceInUseRetryBudgetMs;
+        for (;;) {
+            hr = ActivateClient(retryDeadline);
+            if (SUCCEEDED(hr)) hr = InitializeClient(retryDeadline);
+            if (hr != AUDCLNT_E_DEVICE_IN_USE || GetTickCount64() >= retryDeadline) break;
             Release(client_);
-            Sleep(35);
+            Sleep(25);
         }
     }
     if (FAILED(hr)) {
         RecordError(hr);
         ReleaseInterfaces();
-        if (comInitialized_) {
-            CoUninitialize();
-            comInitialized_ = false;
-        }
         NotifyLifecycle(WasapiSinkLifecycleEvent::OpenExit, hr);
         return hr;
     }
@@ -191,22 +271,22 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     return S_OK;
 }
 
-HRESULT WasapiExclusiveSink::ActivateClient() noexcept {
+HRESULT WasapiExclusiveSink::ActivateClient(ULONGLONG retryDeadline) noexcept {
     if (!device_) return E_UNEXPECTED;
     Release(render_);
     Release(client_);
     ScopedNativeProxyBypass bypass;
     HRESULT hr = E_FAIL;
-    for (int retry = 0; retry < 5; ++retry) {
+    for (;;) {
         hr = device_->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
                                reinterpret_cast<void**>(&client_));
-        if (hr != AUDCLNT_E_DEVICE_IN_USE) break;
-        Sleep(25);
+        if (hr != AUDCLNT_E_DEVICE_IN_USE || GetTickCount64() >= retryDeadline) break;
+        Sleep(20);
     }
     return hr;
 }
 
-HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
+HRESULT WasapiExclusiveSink::InitializeClient(ULONGLONG retryDeadline) noexcept {
     NotifyLifecycle(WasapiSinkLifecycleEvent::InitializeEnter, S_OK);
     const auto finish = [this](HRESULT result) noexcept {
         NotifyLifecycle(WasapiSinkLifecycleEvent::InitializeExit, result);
@@ -226,26 +306,29 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
     for (std::uint32_t candidateIndex = 0;
          candidateIndex < candidateCount && !initialized; ++candidateIndex) {
         if (candidateIndex != 0) {
-            const HRESULT activate = ActivateClient();
+            const HRESULT activate = ActivateClient(retryDeadline);
             if (FAILED(activate)) return finish(activate);
         }
-        config_.format = config_.formatCandidateCount == 0
+        activeFormat_ = config_.formatCandidateCount == 0
             ? config_.format : config_.formatCandidates[candidateIndex];
-        if (!MakeWasapiFormat(config_.format, waveFormat_)) return finish(E_INVALIDARG);
+        config_.format = activeFormat_;
+        if (!MakeWasapiFormat(activeFormat_, waveFormat_)) return finish(E_INVALIDARG);
 
         const auto requested = config_.periodFrames
-            ? PeriodForFrames(config_.periodFrames, config_.format.sampleRate)
+            ? PeriodForFrames(config_.periodFrames, activeFormat_.sampleRate)
             : kDefaultPeriod;
         REFERENCE_TIME period = requested;
         bool unsupported = false;
         for (std::uint32_t attempt = 0; attempt < attempts; ++attempt) {
             HRESULT hr = S_OK;
-            for (int inUseRetry = 0; inUseRetry < 5; ++inUseRetry) {
+            for (;;) {
+                if (!client_) return finish(E_UNEXPECTED);
                 hr = client_->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE,
                                                 &waveFormat_.Format, nullptr);
-                if (hr != AUDCLNT_E_DEVICE_IN_USE) break;
-                Sleep(25);
-                ActivateClient();
+                if (hr != AUDCLNT_E_DEVICE_IN_USE || GetTickCount64() >= retryDeadline) break;
+                Sleep(20);
+                const HRESULT reactivate = ActivateClient(retryDeadline);
+                if (FAILED(reactivate)) return finish(reactivate);
             }
             if (hr == S_FALSE) hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
             if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT) {
@@ -254,13 +337,15 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
             }
             if (FAILED(hr)) return finish(hr);
 
-            for (int inUseRetry = 0; inUseRetry < 5; ++inUseRetry) {
+            for (;;) {
+                if (!client_) return finish(E_UNEXPECTED);
                 hr = client_->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE,
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
                     period, period, &waveFormat_.Format, nullptr);
-                if (hr != AUDCLNT_E_DEVICE_IN_USE) break;
-                Sleep(25);
-                ActivateClient();
+                if (hr != AUDCLNT_E_DEVICE_IN_USE || GetTickCount64() >= retryDeadline) break;
+                Sleep(20);
+                const HRESULT reactivate = ActivateClient(retryDeadline);
+                if (FAILED(reactivate)) return finish(reactivate);
             }
             if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT) {
                 unsupported = true;
@@ -275,9 +360,9 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
             UINT32 alignedFrames{};
             hr = client_->GetBufferSize(&alignedFrames);
             if (FAILED(hr) || alignedFrames == 0) return finish(FAILED(hr) ? hr : E_FAIL);
-            period = PeriodForFrames(alignedFrames, config_.format.sampleRate);
+            period = PeriodForFrames(alignedFrames, activeFormat_.sampleRate);
             if (attempt + 1u >= attempts) return finish(AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED);
-            hr = ActivateClient();
+            hr = ActivateClient(retryDeadline);
             if (FAILED(hr)) return finish(hr);
         }
         if (unsupported) continue;
@@ -286,12 +371,13 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
 
     HRESULT hr = client_->GetBufferSize(&bufferFrames_);
     if (FAILED(hr) || bufferFrames_ == 0) return finish(FAILED(hr) ? hr : E_FAIL);
+    activeContainerBits_ = activeFormat_.containerBits;
+    activeChannels_ = activeFormat_.channels;
     try {
-        if (config_.format.containerBits == 32) {
+        if (activeContainerBits_ == 32) {
             canonicalBuffer_.clear();
         } else {
-            canonicalBuffer_.resize(static_cast<std::size_t>(bufferFrames_) *
-                                    config_.format.channels);
+            canonicalBuffer_.resize(static_cast<std::size_t>(bufferFrames_) * activeChannels_);
         }
     } catch (const std::bad_alloc&) {
         return finish(E_OUTOFMEMORY);
@@ -301,6 +387,8 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
     if (!shutdownEvent_) return finish(HRESULT_FROM_WIN32(GetLastError()));
     audioEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!audioEvent_) return finish(HRESULT_FROM_WIN32(GetLastError()));
+    sourceDrainedEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!sourceDrainedEvent_) return finish(HRESULT_FROM_WIN32(GetLastError()));
     hr = client_->SetEventHandle(audioEvent_);
     if (FAILED(hr)) return finish(hr);
     return finish(client_->GetService(__uuidof(IAudioRenderClient),
@@ -314,13 +402,17 @@ HRESULT WasapiExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
         return result;
     };
     const auto currentState = state_.load(std::memory_order_acquire);
-    if (currentState == WasapiSinkState::Running && renderThread_ && client_ && render_) {
-        source_.store(&source, std::memory_order_release);
-        stopRequested_.store(false, std::memory_order_release);
+    if (currentState == WasapiSinkState::Running && IsRenderThreadAlive() && client_ && render_) {
         endOfStreamSubmitted_.store(false, std::memory_order_release);
+        stopRequested_.store(false, std::memory_order_release);
+        source_.store(&source, std::memory_order_seq_cst);
         return finish(S_OK);
     }
-    if (currentState != WasapiSinkState::Open || !client_ || !render_) {
+    if (currentState == WasapiSinkState::Running && !IsRenderThreadAlive()) {
+        // Recover cleanly if a prior render thread exited unexpectedly.
+        Stop();
+    }
+    if (state_.load(std::memory_order_acquire) != WasapiSinkState::Open || !client_ || !render_) {
         return finish(E_UNEXPECTED);
     }
     if (!shutdownEvent_ || !ResetEvent(shutdownEvent_)) {
@@ -329,16 +421,15 @@ HRESULT WasapiExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
         state_.store(WasapiSinkState::Faulted, std::memory_order_release);
         return finish(error);
     }
-    source_.store(&source, std::memory_order_release);
+    source_.store(&source, std::memory_order_seq_cst);
     stopRequested_.store(false, std::memory_order_release);
-    waitingForSource_.store(false, std::memory_order_release);
     endOfStreamSubmitted_.store(false, std::memory_order_release);
 
     // Prime one complete device buffer before Start. This keeps the first
     // render deterministic and makes short reads observable before cutover.
     const HRESULT prime = RenderOneBuffer();
     if (FAILED(prime)) {
-        source_.store(nullptr, std::memory_order_release);
+        source_.store(nullptr, std::memory_order_seq_cst);
         state_.store(WasapiSinkState::Faulted, std::memory_order_release);
         return finish(prime);
     }
@@ -347,7 +438,7 @@ HRESULT WasapiExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
     if (!renderThread_) {
         const auto hr = HRESULT_FROM_WIN32(GetLastError());
         RecordError(hr);
-        source_.store(nullptr, std::memory_order_release);
+        source_.store(nullptr, std::memory_order_seq_cst);
         state_.store(WasapiSinkState::Faulted, std::memory_order_release);
         return finish(hr);
     }
@@ -360,7 +451,7 @@ HRESULT WasapiExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
         WaitForSingleObject(renderThread_, INFINITE);
         CloseHandle(renderThread_);
         renderThread_ = nullptr;
-        source_.store(nullptr, std::memory_order_release);
+        source_.store(nullptr, std::memory_order_seq_cst);
         state_.store(WasapiSinkState::Faulted, std::memory_order_release);
         return finish(hr);
     }
@@ -369,7 +460,21 @@ HRESULT WasapiExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
 }
 
 HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
-    IIntegerPcmSource* src = source_.load(std::memory_order_acquire);
+    struct ScopedSourceReader final {
+        WasapiExclusiveSink& sink;
+        explicit ScopedSourceReader(WasapiExclusiveSink& s) noexcept : sink(s) {
+            sink.sourceReaderDepth_.fetch_add(1, std::memory_order_seq_cst);
+        }
+        ~ScopedSourceReader() {
+            if (sink.sourceReaderDepth_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                sink.sourceDetaching_.load(std::memory_order_seq_cst) &&
+                sink.sourceDrainedEvent_) {
+                SetEvent(sink.sourceDrainedEvent_);
+            }
+        }
+    } readerScope(*this);
+
+    IIntegerPcmSource* src = source_.load(std::memory_order_seq_cst);
     if (!src || !src->CanProvide(bufferFrames_)) {
         sourceWaits_.fetch_add(1, std::memory_order_relaxed);
         BYTE* data = nullptr;
@@ -391,12 +496,12 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
 
     std::uint32_t written = 0;
     bool endOfStream = false;
-    auto* canonical = config_.format.containerBits == 32
+    auto* canonical = activeContainerBits_ == 32
         ? reinterpret_cast<std::int32_t*>(data) : canonicalBuffer_.data();
     hr = src->Fill(canonical, bufferFrames_, written, endOfStream);
-    if (SUCCEEDED(hr) && written <= bufferFrames_ && config_.format.containerBits != 32) {
-        const auto sampleCount = static_cast<std::size_t>(written) * config_.format.channels;
-        if (!PackCanonicalPcm32(canonical, data, sampleCount, config_.format.containerBits)) {
+    if (SUCCEEDED(hr) && written <= bufferFrames_ && activeContainerBits_ != 32) {
+        const auto sampleCount = static_cast<std::size_t>(written) * activeChannels_;
+        if (!PackCanonicalPcm32(canonical, data, sampleCount, activeContainerBits_)) {
             hr = E_INVALIDARG;
         }
     }
@@ -437,12 +542,14 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     }
     submittedFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
     submittedBuffers_.fetch_add(1, std::memory_order_relaxed);
-    if (endOfStream) endOfStreamSubmitted_.store(true, std::memory_order_release);
-    // EOS belongs to the buffer just released. Stop requesting another buffer
-    // after this full submission; otherwise a source that ends exactly on a
-    // device-buffer boundary would make the render thread submit unbounded
-    // silent buffers and never converge to a terminal state.
-    if (endOfStream) stopRequested_.store(true, std::memory_order_release);
+    if (endOfStream) {
+        // Detach the completed source while keeping the render thread alive
+        // streaming digital silence so a same-format successor track can reuse
+        // this hardware session cleanly without hanging on a dead thread.
+        IIntegerPcmSource* expected = src;
+        source_.compare_exchange_strong(expected, nullptr, std::memory_order_seq_cst);
+        endOfStreamSubmitted_.store(true, std::memory_order_release);
+    }
     return S_OK;
 }
 
@@ -516,9 +623,7 @@ void WasapiExclusiveSink::Stop() noexcept {
         CloseHandle(renderThread_);
         renderThread_ = nullptr;
     }
-    source_.store(nullptr, std::memory_order_release);
-    waitingForSource_.store(false, std::memory_order_release);
-    resumeBlocked_.store(false, std::memory_order_release);
+    source_.store(nullptr, std::memory_order_seq_cst);
     if (client_ && current != WasapiSinkState::Faulted) {
         const HRESULT reset = client_->Reset();
         if (FAILED(reset) && reset != AUDCLNT_E_NOT_INITIALIZED) {
@@ -535,25 +640,17 @@ void WasapiExclusiveSink::Stop() noexcept {
 void WasapiExclusiveSink::Close() noexcept {
     if (state_.load(std::memory_order_acquire) == WasapiSinkState::Closed &&
         !renderThread_ && !client_ && !render_ && !device_ && !enumerator_ &&
-        !shutdownEvent_ && !audioEvent_ && !comInitialized_) {
+        !shutdownEvent_ && !audioEvent_ && !sourceDrainedEvent_) {
         return;
     }
+    ScopedComInit comInit;
     NotifyLifecycle(WasapiSinkLifecycleEvent::CloseEnter, S_OK);
     Stop();
     ReleaseInterfaces();
-    source_.store(nullptr, std::memory_order_release);
+    source_.store(nullptr, std::memory_order_seq_cst);
     state_.store(WasapiSinkState::Closed, std::memory_order_release);
-    if (comInitialized_) {
-        CoUninitialize();
-        comInitialized_ = false;
-    }
     NotifyLifecycle(WasapiSinkLifecycleEvent::CloseExit,
                     static_cast<HRESULT>(lastError_.load(std::memory_order_acquire)));
-}
-
-void WasapiExclusiveSink::SetResumeBlocked(bool blocked) noexcept {
-    resumeBlocked_.store(blocked, std::memory_order_release);
-    if (!blocked && config_.sourceReadyEvent) SetEvent(config_.sourceReadyEvent);
 }
 
 void WasapiExclusiveSink::ReleaseInterfaces() noexcept {
@@ -567,6 +664,10 @@ void WasapiExclusiveSink::ReleaseInterfaces() noexcept {
         CloseHandle(audioEvent_);
         audioEvent_ = nullptr;
     }
+    if (sourceDrainedEvent_) {
+        CloseHandle(sourceDrainedEvent_);
+        sourceDrainedEvent_ = nullptr;
+    }
     Release(device_);
     Release(enumerator_);
     endpointId_.clear();
@@ -574,6 +675,8 @@ void WasapiExclusiveSink::ReleaseInterfaces() noexcept {
     std::fill(canonicalBuffer_.begin(), canonicalBuffer_.end(), 0);
     canonicalBuffer_.clear();
     bufferFrames_ = 0;
+    activeContainerBits_ = 0;
+    activeChannels_ = 0;
 }
 
 void WasapiExclusiveSink::RecordError(HRESULT error) noexcept {

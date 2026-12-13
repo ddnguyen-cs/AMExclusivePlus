@@ -185,6 +185,7 @@ std::mutex g_pipeMutex;
 std::mutex g_outboundMutex;
 std::deque<ammod::ipc::Message> g_outbound;
 HANDLE g_pipe{INVALID_HANDLE_VALUE};
+HANDLE g_pipeWakeEvent{};
 std::atomic<bool> g_ipcConnected{};
 std::atomic<bool> g_ipcEnabled{};
 std::atomic<bool> g_qualityHooksInstalled{};
@@ -245,12 +246,12 @@ struct LocalPcmQueue {
     std::uint32_t formatFlags{};
     std::size_t maximumBytes{};
     std::size_t hardMaximumBytes{512ULL * 1024ULL * 1024ULL};
-    bool active{};
+    std::atomic<bool> active{};
     bool abandoned{};
     std::uint64_t writeEpoch{};
     std::uint64_t capturedFrames{};
     std::uint64_t consumedFrames{};
-    std::uint64_t droppedFrames{};
+    std::atomic<std::uint64_t> droppedFrames{};
     std::uint64_t underrunFrames{};
 
     void Push(const void* data, std::size_t byteCount) {
@@ -259,7 +260,7 @@ struct LocalPcmQueue {
         if (storage.empty() && maximumBytes) storage.resize(maximumBytes);
         if (abandoned) return;
         if (storage.empty() || byteCount > hardMaximumBytes) {
-            droppedFrames += byteCount / bytesPerFrame;
+            droppedFrames.fetch_add(byteCount / bytesPerFrame, std::memory_order_relaxed);
             return;
         }
         const auto requiredBytes = sizeBytes + byteCount;
@@ -282,12 +283,12 @@ struct LocalPcmQueue {
                 readOffset = 0;
                 writeOffset = sizeBytes;
             } catch (const std::bad_alloc&) {
-                droppedFrames += byteCount / bytesPerFrame;
+                droppedFrames.fetch_add(byteCount / bytesPerFrame, std::memory_order_relaxed);
                 return;
             }
         }
         if (abandoned || sizeBytes + byteCount > storage.size()) {
-            droppedFrames += byteCount / bytesPerFrame;
+            droppedFrames.fetch_add(byteCount / bytesPerFrame, std::memory_order_relaxed);
             return;
         }
         const auto* first = static_cast<const BYTE*>(data);
@@ -335,14 +336,14 @@ struct LocalPcmQueue {
         readOffset = 0;
         writeOffset = 0;
         sizeBytes = 0;
-        active = true;
+        active.store(true, std::memory_order_release);
         abandoned = false;
         spaceAvailable.notify_all();
     }
     void Abandon() {
         std::lock_guard lock(mutex);
         ++writeEpoch;
-        active = false;
+        active.store(false, std::memory_order_release);
         abandoned = true;
         readOffset = 0;
         writeOffset = 0;
@@ -1501,14 +1502,18 @@ void ObserveAudioConverterProperty(const wchar_t* operation, void* converter,
     Log(message);
 }
 
-bool InstallQualityLockHooks() {
+ammod::quality::InstallStatus InstallQualityLockHooks() {
     // Quality locking is installation-scoped. Do not gate this path on the UI intent;
     // that intent is reserved for the removed audio-core hook set.
-    if (g_qualityHooksInstalled.load(std::memory_order_acquire)) return true;
+    if (g_qualityHooksInstalled.load(std::memory_order_acquire)) {
+        return ammod::quality::InstallStatus::Installed;
+    }
     HMODULE avFoundation = GetModuleHandleW(L"AVFoundationCF.dll");
     HMODULE coreFoundation = GetModuleHandleW(L"CoreFoundation.dll");
     HMODULE coreMedia = GetModuleHandleW(L"CoreMedia.dll");
-    if (!avFoundation || !coreFoundation || !coreMedia) return false;
+    if (!avFoundation || !coreFoundation || !coreMedia) {
+        return ammod::quality::InstallStatus::RetryableFailure;
+    }
 
     auto installAVCF = [avFoundation](const char* exportName, void* detour, auto& original,
                                       const wchar_t* label) {
@@ -1557,12 +1562,12 @@ bool InstallQualityLockHooks() {
         g_cfPreferencesGetAppBooleanValue && g_cfPreferencesCurrentApplication &&
         g_streamQualityPreferenceKey && g_losslessEnabledPreferenceKey &&
         g_figAlternateAllowableMediaSubtypeFilterCreate;
-    if (!metadataReady) return false;
+    if (!metadataReady) return ammod::quality::InstallStatus::RetryableFailure;
 
-    const bool highestLossless = ammod::quality::Install(coreMedia, coreFoundation, Log);
-    if (!highestLossless) {
+    const auto highestStatus = ammod::quality::Install(coreMedia, coreFoundation, Log);
+    if (highestStatus != ammod::quality::InstallStatus::Installed) {
         Log(L"Highest ALAC quality filter unavailable; quality hooks remain disabled");
-        return false;
+        return highestStatus;
     }
     const bool preferredRate = installAVCF(
         "AVCFPlayerItemSetPreferredMaximumAudioSampleRate",
@@ -1579,12 +1584,13 @@ bool InstallQualityLockHooks() {
         reinterpret_cast<void*>(&HookFigAlternateEligibleLosslessFilterCreate),
         g_originalFigAlternateEligibleLosslessFilterCreate,
         L"FigAlternateEligibleLosslessAudioFilterCreate [quality]");
-    const bool ready = preferredRate && variantPreferences && eligibleLossless && highestLossless;
+    const bool ready = preferredRate && variantPreferences && eligibleLossless;
     if (ready) {
         g_qualityHooksInstalled.store(true, std::memory_order_release);
         Log(L"Quality-lock-only hooks ready; audio renderer/WASAPI/PCM hooks are disabled");
+        return ammod::quality::InstallStatus::Installed;
     }
-    return ready;
+    return ammod::quality::InstallStatus::RetryableFailure;
 }
 
 void DisableExclusiveIntent(const std::wstring& reason, HRESULT hr,
@@ -1595,8 +1601,14 @@ void DisableExclusiveIntent(const std::wstring& reason, HRESULT hr,
 DWORD WINAPI QualityLockHookLoop(void*) {
     // The quality lock is enabled once its verified native hooks are installed;
     // UI/Broker intent belongs only to the removed audio-core path.
-    while (!InstallQualityLockHooks()) {
+    for (;;) {
+        const auto status = InstallQualityLockHooks();
+        if (status == ammod::quality::InstallStatus::Installed) break;
         ammod::quality::SetEnabled(false);
+        if (status == ammod::quality::InstallStatus::UnsupportedAbi) {
+            Log(L"Quality lock disabled permanently for this session due to unverified Apple Music ABI");
+            return 0;
+        }
         Sleep(250);
     }
     ammod::quality::SetEnabled(true);
@@ -1743,8 +1755,11 @@ void SendAgentEvent(ammod::ipc::MessageType type, ammod::ipc::RuntimeState state
     CopyText(message.endpointName, endpointName);
     CopyText(message.format, formatText);
     CopyText(message.detail, detail);
-    std::lock_guard lock(g_outboundMutex);
-    g_outbound.push_back(message);
+    {
+        std::lock_guard lock(g_outboundMutex);
+        g_outbound.push_back(message);
+    }
+    if (g_pipeWakeEvent) SetEvent(g_pipeWakeEvent);
 }
 
 bool ExclusiveRequested() {
@@ -1758,6 +1773,7 @@ bool ExclusiveRequested() {
 void AudioCoreRuntimeEventCallback(void* context,
                                    ammod::audio_v2::AudioCoreRuntimeEvent event,
                                    HRESULT result) noexcept {
+    try {
     auto* runtime = static_cast<ammod::audio_v2::AudioCoreRuntime*>(context);
     if (!runtime) return;
     switch (event) {
@@ -1813,7 +1829,9 @@ void AudioCoreRuntimeEventCallback(void* context,
             // Stop this failed generation locally. The Broker owns the user's
             // persisted intent and immediately re-arms the Agent from the
             // WaitingForStream status sent below.
-            g_nativeP0Puller.DisableForUiOff();
+            if constexpr (!kNativeAcquisitionPassthrough) {
+                g_nativeP0Puller.DisableForUiOff();
+            }
             g_ipcEnabled.store(false, std::memory_order_release);
             g_audioCoreGate.SetUiEnabled(false);
             Log(L"audio core v2 faulted; current attempt retired, exclusive intent remains armed result=" +
@@ -1921,6 +1939,8 @@ void AudioCoreRuntimeEventCallback(void* context,
             std::to_wstring(g_v2P1LastQpc.load(std::memory_order_acquire)));
         break;
     }
+    }
+    } catch (...) {
     }
 }
 
@@ -2080,7 +2100,8 @@ bool ConvertV2LocalToCanonical(const LocalPcmQueue& queue, const BYTE* raw,
 }
 
 bool DrainV2LocalQueue(void* converter, const std::shared_ptr<LocalPcmQueue>& queue) {
-    if (!converter || !queue || !queue->active || !g_audioCoreRuntime.IsConverterBound(converter)) {
+    if (!converter || !queue || !queue->active.load(std::memory_order_acquire) ||
+        !g_audioCoreRuntime.IsConverterBound(converter)) {
         return false;
     }
     thread_local std::array<BYTE, ammod::audio_v2::kMaxBlockFrames * 8u> raw{};
@@ -2097,7 +2118,7 @@ bool DrainV2LocalQueue(void* converter, const std::shared_ptr<LocalPcmQueue>& qu
         std::uint32_t copied{};
         if (!queue->Pop(raw.data(), frames, &copied) || copied != frames) break;
         if (!ConvertV2LocalToCanonical(*queue, raw.data(), frames, canonical.data())) {
-            queue->droppedFrames += frames;
+            queue->droppedFrames.fetch_add(frames, std::memory_order_relaxed);
             Log(L"v2 pre-SRC PCM canonicalization failed converter=" +
                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)));
             break;
@@ -2112,7 +2133,7 @@ bool DrainV2LocalQueue(void* converter, const std::shared_ptr<LocalPcmQueue>& qu
             2u, frames * static_cast<std::uint32_t>(sizeof(float) * 2u), canonical.data()};
         const ammod::audio_v2::ApplePcmBufferListView list{1u, &buffer};
         if (!g_audioCoreRuntime.OnPcmOutput(converter, canonicalFormat, list, frames)) {
-            queue->droppedFrames += frames;
+            queue->droppedFrames.fetch_add(frames, std::memory_order_relaxed);
             Log(L"v2 pre-SRC PCM ACv2 intake rejected after staging dequeue converter=" +
                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
                 L" frames=" + std::to_wstring(frames));
@@ -2128,13 +2149,14 @@ bool PromoteV2LocalQueue(void* converter) {
     if (!queue) return false;
     {
         std::lock_guard lock(queue->mutex);
-        if (queue->droppedFrames != 0) {
+        const auto dropped = queue->droppedFrames.load(std::memory_order_acquire);
+        if (dropped != 0) {
             Log(L"v2 pre-SRC PCM promotion refused because staging already dropped frames converter=" +
                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
-                L" droppedFrames=" + std::to_wstring(queue->droppedFrames));
+                L" droppedFrames=" + std::to_wstring(dropped));
             return false;
         }
-        queue->active = true;
+        queue->active.store(true, std::memory_order_release);
         queue->abandoned = false;
     }
     (void)DrainV2LocalQueue(converter, queue);
@@ -2223,15 +2245,21 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                                                       std::uint32_t propertyId,
                                                       std::uint32_t dataSize,
                                                       const void* data) {
-    const bool serializedCursorUpdate = propertyId ==
-        ammod::apple_private::audio_converter_property::kCursor &&
-        g_nativeP0Puller.Tracks(converter);
+    bool serializedCursorUpdate = false;
+    (void)serializedCursorUpdate;
     std::unique_lock<std::mutex> p0PropertyLock;
-    if (serializedCursorUpdate) p0PropertyLock = std::unique_lock<std::mutex>(g_p0FillMutex);
+    if constexpr (!kNativeAcquisitionPassthrough) {
+        serializedCursorUpdate = propertyId ==
+            ammod::apple_private::audio_converter_property::kCursor &&
+            g_nativeP0Puller.Tracks(converter);
+        if (serializedCursorUpdate) p0PropertyLock = std::unique_lock<std::mutex>(g_p0FillMutex);
+    }
     const auto result = g_v2OriginalAudioConverterSetProperty
         ? g_v2OriginalAudioConverterSetProperty(converter, propertyId, dataSize, data) : -1;
-    if (serializedCursorUpdate && result == 0) {
-        g_nativeP0Puller.ResumeAfterCursorProperty(converter);
+    if constexpr (!kNativeAcquisitionPassthrough) {
+        if (serializedCursorUpdate && result == 0) {
+            g_nativeP0Puller.ResumeAfterCursorProperty(converter);
+        }
     }
     if (g_nativeTraceEnabled.load(std::memory_order_acquire) &&
         g_nativeTracePropertyCalls.fetch_add(1, std::memory_order_relaxed) < 256) {
@@ -2292,8 +2320,10 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                         if ((refreshedSource.mFormatID == 0x616C6163 ||
                              refreshedSource.mFormatID == 0x716C6163) &&
                             refreshedDestination.mFormatID == 0x6C70636D) {
-                            g_nativeP0Puller.ObserveNativeCookie(
-                                converter, data, dataSize, refreshedSource, refreshedDestination);
+                            if constexpr (!kNativeAcquisitionPassthrough) {
+                                g_nativeP0Puller.ObserveNativeCookie(
+                                    converter, data, dataSize, refreshedSource, refreshedDestination);
+                            }
                             ObserveDecodedSourceFormat(&refreshedSource, &refreshedDestination,
                                                        converter, _ReturnAddress());
                             g_audioCoreRuntime.OnConverterCreated(
@@ -2383,31 +2413,32 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
     std::uint32_t* outputPackets, void* outputData, void* packetDescriptions) {
     const bool p0Candidate = g_audioCoreRuntime.IsP0Converter(converter);
     std::unique_lock<std::mutex> p0FillLock;
-    if (p0Candidate) {
-        p0FillLock = std::unique_lock<std::mutex>(g_p0FillMutex);
-        // After the Mod-owned worker has successfully reached the bound P0
-        // tap, the Apple caller is kept alive with the same normal empty-read
-        // status used by Apple's callback.  It never enters the decoder again;
-        // only the worker below calls the original Fill ABI.
-        if (!kNativeAcquisitionPassthrough &&
-            g_nativeP0Puller.ShouldSuppressNativeFill(converter)) {
-            if (outputPackets) *outputPackets = 0;
-            if (outputData) {
-                auto* list = static_cast<AppleAudioBufferList*>(outputData);
-                if (list->mNumberBuffers <= 8) {
-                    for (std::uint32_t index = 0; index < list->mNumberBuffers; ++index) {
-                        list->mBuffers[index].mDataByteSize = 0;
+    if constexpr (!kNativeAcquisitionPassthrough) {
+        if (p0Candidate) {
+            p0FillLock = std::unique_lock<std::mutex>(g_p0FillMutex);
+            // After the Mod-owned worker has successfully reached the bound P0
+            // tap, the Apple caller is kept alive with the same normal empty-read
+            // status used by Apple's callback.  It never enters the decoder again;
+            // only the worker below calls the original Fill ABI.
+            if (g_nativeP0Puller.ShouldSuppressNativeFill(converter)) {
+                if (outputPackets) *outputPackets = 0;
+                if (outputData) {
+                    auto* list = static_cast<AppleAudioBufferList*>(outputData);
+                    if (list->mNumberBuffers <= 8) {
+                        for (std::uint32_t index = 0; index < list->mNumberBuffers; ++index) {
+                            list->mBuffers[index].mDataByteSize = 0;
+                        }
                     }
                 }
+                static std::atomic<std::uint64_t> suppressedCalls{};
+                const auto suppressed = suppressedCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (suppressed <= 4 || suppressed % 256u == 0) {
+                    Log(L"audio core v2 native P0 Fill suppressed; Mod-owned producer active converter=" +
+                        std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
+                        L" call=" + std::to_wstring(suppressed));
+                }
+                return 3;
             }
-            static std::atomic<std::uint64_t> suppressedCalls{};
-            const auto suppressed = suppressedCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (suppressed <= 4 || suppressed % 256u == 0) {
-                Log(L"audio core v2 native P0 Fill suppressed; Mod-owned producer active converter=" +
-                    std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
-                    L" call=" + std::to_wstring(suppressed));
-            }
-            return 3;
         }
     }
     const bool nativeTrace = g_nativeTraceEnabled.load(std::memory_order_acquire);
@@ -2458,10 +2489,10 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
                     static_cast<std::uint64_t>(returned) * trace->localQueue->bytesPerFrame) {
                 trace->localQueue->Push(list->mBuffers[0].mData,
                                         list->mBuffers[0].mDataByteSize);
-                if (!trace->localQueue->active) {
+                if (!trace->localQueue->active.load(std::memory_order_acquire)) {
                     g_audioCoreRuntime.RequestLocalSuccessorBind(trace->converter);
                 }
-                if (trace->localQueue->active) {
+                if (trace->localQueue->active.load(std::memory_order_acquire)) {
                     (void)DrainV2LocalQueue(trace->converter, trace->localQueue);
                 }
             }
@@ -2499,11 +2530,13 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
             wrapInput ? static_cast<void*>(&inputContext) : inputUserData,
             outputPackets, outputData, packetDescriptions) : -1;
     const auto producedPackets = outputPackets ? *outputPackets : 0u;
-    if (p0Candidate) {
-        // Capture the real callback/user-data pair even when this particular
-        // Fill has no decoded frames.  Binding can complete on a later graph
-        // event, while the pair remains valid for the same converter.
-        g_nativeP0Puller.ObserveNativeFill(converter, inputProc, inputUserData, requestedPackets);
+    if constexpr (!kNativeAcquisitionPassthrough) {
+        if (p0Candidate) {
+            // Capture the real callback/user-data pair even when this particular
+            // Fill has no decoded frames.  Binding can complete on a later graph
+            // event, while the pair remains valid for the same converter.
+            g_nativeP0Puller.ObserveNativeFill(converter, inputProc, inputUserData, requestedPackets);
+        }
     }
     if (nativeTrace && (traceCall <= 64 || result != 0 || traceCall % 256u == 0)) {
         const auto outputShape = InspectNativeTraceBuffers(outputData);
@@ -2599,13 +2632,19 @@ AppleOSStatus __cdecl HookV2AudioConverterReset(void* converter) {
             (rva(resetStack[2]) == ammod::apple_private::agent_stack::kLocalSeekResetFrame2[0] ||
              rva(resetStack[2]) == ammod::apple_private::agent_stack::kLocalSeekResetFrame2[1]);
     }
-    const bool trackedP0 = g_nativeP0Puller.Tracks(converter);
-    if (trackedP0) g_nativeP0Puller.PauseForReset(converter);
+    bool trackedP0 = false;
+    (void)trackedP0;
     std::unique_lock<std::mutex> p0ResetLock;
-    if (trackedP0) p0ResetLock = std::unique_lock<std::mutex>(g_p0FillMutex);
+    if constexpr (!kNativeAcquisitionPassthrough) {
+        trackedP0 = g_nativeP0Puller.Tracks(converter);
+        if (trackedP0) g_nativeP0Puller.PauseForReset(converter);
+        if (trackedP0) p0ResetLock = std::unique_lock<std::mutex>(g_p0FillMutex);
+    }
     const auto result = g_v2OriginalAudioConverterReset
         ? g_v2OriginalAudioConverterReset(converter) : -1;
-    if (trackedP0 && result != 0) g_nativeP0Puller.ResumeAfterCursorProperty(converter);
+    if constexpr (!kNativeAcquisitionPassthrough) {
+        if (trackedP0 && result != 0) g_nativeP0Puller.ResumeAfterCursorProperty(converter);
+    }
     if (g_nativeTraceEnabled.load(std::memory_order_acquire)) {
         Log(L"native trace AudioConverterReset converter=" +
             std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
@@ -2613,7 +2652,9 @@ AppleOSStatus __cdecl HookV2AudioConverterReset(void* converter) {
             CaptureCurrentStackText(2, 8));
     }
     if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
-        if (trackedP0) g_nativeP0Puller.ResetAfterNativeReset(converter);
+        if constexpr (!kNativeAcquisitionPassthrough) {
+            if (trackedP0) g_nativeP0Puller.ResetAfterNativeReset(converter);
+        }
         if (localQueue && localSeekReset) localQueue->FlushForSeek();
         g_audioCoreRuntime.OnConverterReset(converter, localSeekReset);
         bool localEndSealed{};
@@ -2640,7 +2681,7 @@ AppleOSStatus __cdecl HookV2AudioConverterReset(void* converter) {
                 L" stagingBefore=" + std::to_wstring(stagingBefore) +
                 L" stagingAfter=" + std::to_wstring(stagingAfter) +
                 L" acv2Available=" + std::to_wstring(
-                    g_audioCoreRuntime.Coordinator().AvailableFrames()) +
+                    g_audioCoreRuntime.Coordinator().BufferedFrames()) +
                 L" eosSealed=" + std::to_wstring(localEndSealed));
         }
     }
@@ -2669,9 +2710,11 @@ AppleOSStatus __cdecl HookV2AudioConverterDispose(void* converter) {
             L" queuedFrames=" + std::to_wstring(V2LocalQueueAvailableFrames(localQueue)));
     }
 
-    const bool trackedP0 = g_nativeP0Puller.BeginDispose(converter);
     std::unique_lock<std::mutex> p0DisposeLock;
-    if (trackedP0) p0DisposeLock = std::unique_lock<std::mutex>(g_p0FillMutex);
+    if constexpr (!kNativeAcquisitionPassthrough) {
+        const bool trackedP0 = g_nativeP0Puller.BeginDispose(converter);
+        if (trackedP0) p0DisposeLock = std::unique_lock<std::mutex>(g_p0FillMutex);
+    }
     const auto result = g_v2OriginalAudioConverterDispose
         ? g_v2OriginalAudioConverterDispose(converter) : -1;
     if (g_nativeTraceEnabled.load(std::memory_order_acquire)) {
@@ -3064,28 +3107,37 @@ const wchar_t* WasapiSinkLifecycleText(
 
 void V2OnSinkLifecycle(void*, ammod::audio_v2::WasapiSinkLifecycleEvent event,
                        HRESULT result) noexcept {
-    Log(L"v2 sink lifecycle event=" + std::wstring(WasapiSinkLifecycleText(event)) +
-        L" qpc=" + std::to_wstring(CurrentQpc()) + L" result=" + HResultText(result));
+    try {
+        Log(L"v2 sink lifecycle event=" + std::wstring(WasapiSinkLifecycleText(event)) +
+            L" qpc=" + std::to_wstring(CurrentQpc()) + L" result=" + HResultText(result));
+    } catch (...) {
+    }
 }
 
 void V2OnNativeInitialize(void* context, void* client, const wchar_t* endpoint,
                           AUDCLNT_SHAREMODE shareMode, DWORD flags,
                           const WAVEFORMATEX* format, HRESULT result) noexcept {
-    Log(L"v2 native client Initialize client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" shareMode=" + std::to_wstring(static_cast<unsigned>(shareMode)) +
-        L" flags=0x" + HResultText(static_cast<HRESULT>(flags)).substr(2) +
-        L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()) +
-        L" endpoint=" + (endpoint ? std::wstring(endpoint) : std::wstring()) +
-        L" format{" + FormatText(format) + L"}");
+    try {
+        Log(L"v2 native client Initialize client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" shareMode=" + std::to_wstring(static_cast<unsigned>(shareMode)) +
+            L" flags=0x" + HResultText(static_cast<HRESULT>(flags)).substr(2) +
+            L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()) +
+            L" endpoint=" + (endpoint ? std::wstring(endpoint) : std::wstring()) +
+            L" format{" + FormatText(format) + L"}");
+    } catch (...) {
+    }
     static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->OnNativeClientInitialized(
         client, endpoint, shareMode, flags, format, result);
 }
 
 void V2OnNativeStart(void* context, void* client, HRESULT result) noexcept {
-    Log(L"v2 native client Start client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client Start client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
     static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->OnNativeClientStarted(client, result);
 }
 
@@ -3093,30 +3145,42 @@ bool V2BeforeNativeStop(void* context, void* client) noexcept {
     const auto enter = CurrentQpc();
     const bool eofReady = static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)
         ->BeforeNativeClientStop(client);
-    Log(L"v2 native client pre-stop client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" eofReady=" + std::to_wstring(eofReady) +
-        L" enterQpc=" + std::to_wstring(enter) +
-        L" returnQpc=" + std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client pre-stop client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" eofReady=" + std::to_wstring(eofReady) +
+            L" enterQpc=" + std::to_wstring(enter) +
+            L" returnQpc=" + std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
     return eofReady;
 }
 
 void V2OnNativeStop(void* context, void* client, HRESULT result) noexcept {
-    Log(L"v2 native client Stop client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client Stop client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
     auto* runtime = static_cast<ammod::audio_v2::AudioCoreRuntime*>(context);
     void* streamingConverter = runtime->OnNativeClientStopped(client, result);
     if (streamingConverter) {
-        Log(L"v2 streaming native-stop awaiting producer EOF converter=" +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(streamingConverter)));
+        try {
+            Log(L"v2 streaming native-stop awaiting producer EOF converter=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(streamingConverter)));
+        } catch (...) {
+        }
     }
 }
 
 void V2OnNativeReset(void* context, void* client, HRESULT result) noexcept {
-    Log(L"v2 native client Reset client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client Reset client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
     static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->OnNativeClientReset(client, result);
 }
 
@@ -3126,11 +3190,14 @@ void V2OnNativeGetBuffer(void*, void* client, std::uint32_t frames,
     const bool trace = g_nativeTraceEnabled.load(std::memory_order_relaxed);
     if (FAILED(result) || (call <= 4) ||
         (trace && (call <= 12 || call % 256u == 0))) {
-        Log(L"v2 native GetBuffer client=" +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-            L" frames=" + std::to_wstring(frames) + L" result=" +
-            HResultText(result) + L" shadow=" + std::to_wstring(shadow) + L" qpc=" +
-            std::to_wstring(CurrentQpc()));
+        try {
+            Log(L"v2 native GetBuffer client=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+                L" frames=" + std::to_wstring(frames) + L" result=" +
+                HResultText(result) + L" shadow=" + std::to_wstring(shadow) + L" qpc=" +
+                std::to_wstring(CurrentQpc()));
+        } catch (...) {
+        }
     }
 }
 
@@ -3140,11 +3207,14 @@ void V2OnNativeReleaseBuffer(void*, void* client, std::uint32_t frames,
     const bool trace = g_nativeTraceEnabled.load(std::memory_order_relaxed);
     if (FAILED(result) || (call <= 4) ||
         (trace && (call <= 12 || call % 256u == 0))) {
-        Log(L"v2 native ReleaseBuffer client=" +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-            L" frames=" + std::to_wstring(frames) + L" result=" +
-            HResultText(result) + L" shadow=" + std::to_wstring(shadow) + L" qpc=" +
-            std::to_wstring(CurrentQpc()));
+        try {
+            Log(L"v2 native ReleaseBuffer client=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+                L" frames=" + std::to_wstring(frames) + L" result=" +
+                HResultText(result) + L" shadow=" + std::to_wstring(shadow) + L" qpc=" +
+                std::to_wstring(CurrentQpc()));
+        } catch (...) {
+        }
     }
 }
 
@@ -3152,17 +3222,23 @@ void V2OnNativeMethod(void*, void* client, const wchar_t* method, HRESULT result
     // GetCurrentPadding is called at render cadence. Successful proxy-method
     // tracing is therefore opt-in; failures remain visible in production.
     if (SUCCEEDED(result) && !g_nativeTraceEnabled.load(std::memory_order_relaxed)) return;
-    Log(L"v2 native client method=" + (method ? std::wstring(method) : std::wstring()) +
-        L" client=" + std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" result=" + HResultText(result) + L" qpc=" +
-        std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client method=" + (method ? std::wstring(method) : std::wstring()) +
+            L" client=" + std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" result=" + HResultText(result) + L" qpc=" +
+            std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
 }
 
 void V2OnNativeService(void*, void* client, REFIID serviceIid, HRESULT result) noexcept {
-    Log(L"v2 native client service client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" iid=" + GuidText(serviceIid) + L" result=" + HResultText(result) +
-        L" qpc=" + std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client service client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" iid=" + GuidText(serviceIid) + L" result=" + HResultText(result) +
+            L" qpc=" + std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
 }
 
 std::uint32_t V2NativePumpPeriodMs(void* context) noexcept {
@@ -3178,50 +3254,69 @@ HRESULT V2PrepareNativeHandoff(void*, void* client) noexcept {
     auto* proxy = static_cast<ammod::audio_v2::NativeAudioClientProxy*>(client);
     const auto result = proxy ? proxy->PrepareForExclusiveHandoff()
                               : AUDCLNT_E_NOT_INITIALIZED;
-    Log(L"v2 native client prepare exclusive handoff client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" result=" + HResultText(result) + L" qpc=" +
-        std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client prepare exclusive handoff client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" result=" + HResultText(result) + L" qpc=" +
+            std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
     return result;
 }
 
 void V2FinalizeNativeHandoff(void*, void* client) noexcept {
     auto* proxy = static_cast<ammod::audio_v2::NativeAudioClientProxy*>(client);
     if (proxy) proxy->FinalizeExclusiveHandoff();
-    Log(L"v2 native client finalized exclusive handoff client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" qpc=" + std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client finalized exclusive handoff client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" qpc=" + std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
 }
 
 HRESULT V2ResumeNativeAfterFailedHandoff(void*, void* client) noexcept {
     auto* proxy = static_cast<ammod::audio_v2::NativeAudioClientProxy*>(client);
     const auto result = proxy ? proxy->Start() : AUDCLNT_E_NOT_INITIALIZED;
-    Log(L"v2 native client resume after failed handoff client=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
-        L" result=" + HResultText(result) + L" qpc=" +
-        std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native client resume after failed handoff client=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
+            L" result=" + HResultText(result) + L" qpc=" +
+            std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
     return result;
 }
 
 HRESULT V2PrepareNativeGraphHandoff(void*, void* unit) noexcept {
     if (!unit) return E_INVALIDARG;
-    if (kNativeAcquisitionPassthrough) {
-        Log(L"v2 native graph prepare exclusive handoff unit=" +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) +
-            L" stop=not-requested uninitialize=not-requested native-acquisition=passthrough independent-decoder=disabled qpc=" +
-            std::to_wstring(CurrentQpc()));
+    if constexpr (kNativeAcquisitionPassthrough) {
+        try {
+            Log(L"v2 native graph prepare exclusive handoff unit=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) +
+                L" stop=not-requested uninitialize=not-requested native-acquisition=passthrough independent-decoder=disabled qpc=" +
+                std::to_wstring(CurrentQpc()));
+        } catch (...) {
+        }
+        return S_OK;
+    } else {
+        std::unique_lock p0FillLock(g_p0FillMutex);
+        if (!g_nativeP0Puller.PrepareIndependentDecoder()) {
+            try {
+                Log(L"v2 native graph prepare exclusive handoff independent P0 decoder unavailable");
+            } catch (...) {
+            }
+            return E_FAIL;
+        }
+        try {
+            Log(L"v2 native graph prepare exclusive handoff unit=" +
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) +
+                L" stop=not-requested uninitialize=not-requested independent-decoder=ready qpc=" +
+                std::to_wstring(CurrentQpc()));
+        } catch (...) {
+        }
         return S_OK;
     }
-    std::unique_lock p0FillLock(g_p0FillMutex);
-    if (!g_nativeP0Puller.PrepareIndependentDecoder()) {
-        Log(L"v2 native graph prepare exclusive handoff independent P0 decoder unavailable");
-        return E_FAIL;
-    }
-    Log(L"v2 native graph prepare exclusive handoff unit=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) +
-        L" stop=not-requested uninitialize=not-requested independent-decoder=ready qpc=" +
-        std::to_wstring(CurrentQpc()));
-    return S_OK;
 }
 
 HRESULT V2ResumeNativeGraphAfterFailedHandoff(void*, void* unit) noexcept {
@@ -3231,10 +3326,13 @@ HRESULT V2ResumeNativeGraphAfterFailedHandoff(void*, void* unit) noexcept {
     const auto result = g_v2OriginalAudioOutputUnitStart
         ? static_cast<HRESULT>(g_v2OriginalAudioOutputUnitStart(unit))
         : E_NOTIMPL;
-    Log(L"v2 native graph resume after failed handoff unit=" +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) +
-        L" initialize=not-requested start=" + HResultText(result) + L" qpc=" +
-        std::to_wstring(CurrentQpc()));
+    try {
+        Log(L"v2 native graph resume after failed handoff unit=" +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) +
+            L" initialize=not-requested start=" + HResultText(result) + L" qpc=" +
+            std::to_wstring(CurrentQpc()));
+    } catch (...) {
+    }
     return result;
 }
 
@@ -3447,13 +3545,14 @@ DWORD WINAPI PipeClientLoop(void*) {
     using namespace ammod::ipc;
     const auto name = PipeName();
     if (name.empty()) return 1;
+    HANDLE writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     for (;;) {
         if (!WaitNamedPipeW(name.c_str(), 2000)) {
             Sleep(1000);
             continue;
         }
         HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                  OPEN_EXISTING, 0, nullptr);
+                                  OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
             Sleep(1000);
             continue;
@@ -3467,92 +3566,110 @@ DWORD WINAPI PipeClientLoop(void*) {
         {
             std::lock_guard lock(g_pipeMutex);
             g_pipe = pipe;
-            g_ipcConnected.store(true);
+            g_ipcConnected.store(true, std::memory_order_release);
             g_ipcEnabled.store(false, std::memory_order_release);
             g_audioCoreGate.SetUiEnabled(false);
-            g_nativeP0Puller.DisableForUiOff();
+            if constexpr (!kNativeAcquisitionPassthrough) g_nativeP0Puller.DisableForUiOff();
             g_audioCoreRuntime.SetUiEnabled(false);
             auto hello = NewMessage(MessageType::Hello, Role::Agent);
             hello.agentPid = GetCurrentProcessId();
-            if (!WriteMessage(pipe, hello)) g_ipcConnected.store(false);
+            if (!WriteMessageOverlapped(pipe, hello, writeEvent)) {
+                g_ipcConnected.store(false, std::memory_order_release);
+            }
         }
         Log(L"broker IPC connected");
 
-        Message incoming{};
-        while (g_ipcConnected.load()) {
-            Message outbound{};
-            bool hasOutbound{};
-            {
-                std::lock_guard lock(g_outboundMutex);
-                if (!g_outbound.empty()) {
-                    outbound = g_outbound.front();
-                    g_outbound.pop_front();
-                    hasOutbound = true;
+        AsyncMessageReader reader(pipe);
+        if (reader.IsValid()) {
+            HANDLE waitHandles[2] = {reader.Event(), g_pipeWakeEvent};
+            const DWORD handleCount = g_pipeWakeEvent ? 2u : 1u;
+            while (g_ipcConnected.load(std::memory_order_acquire)) {
+                // Drain all pending outbound Agent events.
+                bool writeFailed = false;
+                for (;;) {
+                    Message outbound{};
+                    {
+                        std::lock_guard lock(g_outboundMutex);
+                        if (g_outbound.empty()) break;
+                        outbound = g_outbound.front();
+                        g_outbound.pop_front();
+                    }
+                    if (!WriteMessageOverlapped(pipe, outbound, writeEvent)) {
+                        std::lock_guard lock(g_outboundMutex);
+                        g_outbound.push_front(outbound);
+                        g_ipcConnected.store(false, std::memory_order_release);
+                        writeFailed = true;
+                        break;
+                    }
                 }
-            }
-            if (hasOutbound && !WriteMessage(pipe, outbound)) {
-                std::lock_guard lock(g_outboundMutex);
-                g_outbound.push_front(outbound);
-                g_ipcConnected.store(false);
-                break;
-            }
-            if (!ReadMessageTimeout(pipe, incoming, 50)) {
-                if (GetLastError() == ERROR_TIMEOUT) continue;
-                break;
-            }
-            if (incoming.type == MessageType::StatusChanged) {
-                const bool enabled = incoming.enabledIntent != 0;
-                const auto hardwareBufferMs = incoming.hardwareBufferMs
-                    ? incoming.hardwareBufferMs : 20u;
-                g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
-                g_audioCoreRuntime.SetEndpointId(incoming.selectedEndpointId);
-                g_ipcEnabled.store(enabled, std::memory_order_release);
-                if (!enabled) g_nativeP0Puller.DisableForUiOff();
-                g_audioCoreGate.SetUiEnabled(enabled);
-                g_audioCoreRuntime.SetUiEnabled(enabled);
-                Log(L"broker status received enabled=" +
-                    std::to_wstring(incoming.enabledIntent) + L" state=" +
-                    std::to_wstring(static_cast<unsigned>(incoming.state)) +
-                    L" hardwareBufferMs=" + std::to_wstring(hardwareBufferMs) +
-                    L" selectedEndpoint=" + incoming.selectedEndpointId);
-            } else if (incoming.type == MessageType::SetEndpoint) {
-                g_audioCoreRuntime.SetEndpointId(incoming.selectedEndpointId);
-                Log(L"broker set_endpoint received id=" + std::wstring(incoming.selectedEndpointId));
-            } else if (incoming.type == MessageType::TransportIntent) {
-                if (wcscmp(incoming.detail, L"play_pause") == 0) {
-                    g_audioCoreRuntime.OnTransportPlayPause();
-                    Log(L"transport intent play_pause");
-                } else if (wcscmp(incoming.detail, L"selection_arm") == 0) {
-                    g_audioCoreRuntime.OnTransportSelectionArm(incoming.generation);
-                    Log(L"transport intent selection_arm epoch=" +
-                        std::to_wstring(incoming.generation));
-                } else if (wcscmp(incoming.detail, L"skip_arm") == 0) {
-                    g_audioCoreRuntime.OnTransportSkipArm(incoming.generation);
-                    Log(L"transport intent skip_arm epoch=" +
-                        std::to_wstring(incoming.generation));
-                } else if (wcscmp(incoming.detail, L"skip") == 0) {
-                    g_audioCoreRuntime.OnTransportSkip(incoming.generation);
-                    Log(L"transport intent skip epoch=" +
-                        std::to_wstring(incoming.generation));
-                } else if (wcscmp(incoming.detail, L"seek_begin") == 0) {
-                    g_audioCoreRuntime.OnTransportSeekBegin(incoming.generation);
-                    Log(L"transport intent seek_begin epoch=" +
-                        std::to_wstring(incoming.generation));
-                } else if (wcscmp(incoming.detail, L"seek_commit") == 0) {
-                    g_audioCoreRuntime.OnTransportSeekCommit(incoming.generation);
-                    Log(L"transport intent seek_commit epoch=" +
-                        std::to_wstring(incoming.generation));
+                if (writeFailed) break;
+
+                Message incoming{};
+                const auto poll = reader.Poll(incoming);
+                if (poll == ReadPollResult::Disconnected) break;
+                if (poll == ReadPollResult::MessageReady) {
+                    if (incoming.type == MessageType::StatusChanged) {
+                        const bool enabled = incoming.enabledIntent != 0;
+                        const auto hardwareBufferMs = incoming.hardwareBufferMs
+                            ? incoming.hardwareBufferMs : 20u;
+                        g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
+                        g_audioCoreRuntime.SetEndpointId(incoming.selectedEndpointId);
+                        g_ipcEnabled.store(enabled, std::memory_order_release);
+                        if constexpr (!kNativeAcquisitionPassthrough) {
+                            if (!enabled) g_nativeP0Puller.DisableForUiOff();
+                        }
+                        g_audioCoreGate.SetUiEnabled(enabled);
+                        g_audioCoreRuntime.SetUiEnabled(enabled);
+                        Log(L"broker status received enabled=" +
+                            std::to_wstring(incoming.enabledIntent) + L" state=" +
+                            std::to_wstring(static_cast<unsigned>(incoming.state)) +
+                            L" hardwareBufferMs=" + std::to_wstring(hardwareBufferMs) +
+                            L" selectedEndpoint=" + incoming.selectedEndpointId);
+                    } else if (incoming.type == MessageType::SetEndpoint) {
+                        g_audioCoreRuntime.SetEndpointId(incoming.selectedEndpointId);
+                        Log(L"broker set_endpoint received id=" + std::wstring(incoming.selectedEndpointId));
+                    } else if (incoming.type == MessageType::TransportIntent) {
+                        if (wcscmp(incoming.detail, L"play_pause") == 0) {
+                            g_audioCoreRuntime.OnTransportPlayPause();
+                            Log(L"transport intent play_pause");
+                        } else if (wcscmp(incoming.detail, L"selection_arm") == 0) {
+                            g_audioCoreRuntime.OnTransportSelectionArm(incoming.generation);
+                            Log(L"transport intent selection_arm epoch=" +
+                                std::to_wstring(incoming.generation));
+                        } else if (wcscmp(incoming.detail, L"skip_arm") == 0) {
+                            g_audioCoreRuntime.OnTransportSkipArm(incoming.generation);
+                            Log(L"transport intent skip_arm epoch=" +
+                                std::to_wstring(incoming.generation));
+                        } else if (wcscmp(incoming.detail, L"skip") == 0) {
+                            g_audioCoreRuntime.OnTransportSkip(incoming.generation);
+                            Log(L"transport intent skip epoch=" +
+                                std::to_wstring(incoming.generation));
+                        } else if (wcscmp(incoming.detail, L"seek_begin") == 0) {
+                            g_audioCoreRuntime.OnTransportSeekBegin(incoming.generation);
+                            Log(L"transport intent seek_begin epoch=" +
+                                std::to_wstring(incoming.generation));
+                        } else if (wcscmp(incoming.detail, L"seek_commit") == 0) {
+                            g_audioCoreRuntime.OnTransportSeekCommit(incoming.generation);
+                            Log(L"transport intent seek_commit epoch=" +
+                                std::to_wstring(incoming.generation));
+                        }
+                    } else if (incoming.type == MessageType::Goodbye) {
+                        break;
+                    }
+                    continue;
                 }
-            } else if (incoming.type == MessageType::Goodbye) {
-                break;
+
+                const DWORD wait = WaitForMultipleObjects(handleCount, waitHandles, FALSE, INFINITE);
+                if (wait == WAIT_FAILED) break;
             }
+            reader.CancelAndWait();
         }
         {
             std::lock_guard lock(g_pipeMutex);
-            g_ipcConnected.store(false);
-            g_ipcEnabled.store(false);
+            g_ipcConnected.store(false, std::memory_order_release);
+            g_ipcEnabled.store(false, std::memory_order_release);
             g_audioCoreGate.SetUiEnabled(false);
-            g_nativeP0Puller.DisableForUiOff();
+            if constexpr (!kNativeAcquisitionPassthrough) g_nativeP0Puller.DisableForUiOff();
             g_audioCoreRuntime.SetUiEnabled(false);
             if (g_pipe == pipe) g_pipe = INVALID_HANDLE_VALUE;
         }
@@ -3568,6 +3685,7 @@ DWORD WINAPI InitializeHooks(void*) {
     const auto directory = std::filesystem::path(modulePath).parent_path();
     g_iniPath = directory / L"am-exclusive.ini";
     g_logPath = directory / L"am-exclusive.log";
+    g_pipeWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     LogEnvironmentSnapshot();
     g_nativeTraceEnabled.store(ReadBool(L"native_trace", false), std::memory_order_release);
     ammod::quality::SetEnabled(false);

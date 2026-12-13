@@ -47,17 +47,16 @@ using WindowObserverRef = winrt::weak_ref<Xaml::Window>;
 HMODULE g_module{};
 std::filesystem::path g_logPath;
 std::mutex g_logMutex;
-std::mutex g_pipeMutex;
-std::mutex g_pipeWriteMutex;
 std::mutex g_statusMutex;
 std::mutex g_uiTargetMutex;
 std::mutex g_transportMutex;
 std::mutex g_endpointMutex;
-HANDLE g_pipe{INVALID_HANDLE_VALUE};
+HANDLE g_pipeWakeEvent{};
 Message g_status{};
 std::atomic<bool> g_connected{};
 std::atomic<bool> g_suppressToggle{};
-std::atomic<int> g_programmaticToggleValue{-1};
+std::atomic<int> g_programmaticToggleSettings{-1};
+std::atomic<int> g_programmaticToggleNowPlaying{-1};
 std::atomic<int> g_pendingEnabled{-1};
 std::atomic<int> g_pendingHardwareBufferMs{-1};
 std::atomic<int> g_requestedHardwareBufferMs{-1};
@@ -65,12 +64,16 @@ std::atomic<ULONGLONG> g_hardwareBufferAckDeadlineTick{};
 std::atomic<bool> g_hardwareBufferInputDirty{};
 std::atomic<bool> g_hardwareBufferTextUpdating{};
 std::atomic<std::uint64_t> g_lastLoggedGeneration{UINT64_MAX};
+std::atomic<std::uint64_t> g_lastAppliedStatusGeneration{UINT64_MAX};
+std::atomic<std::uint64_t> g_lastAppliedEndpointsVersion{UINT64_MAX};
+std::atomic<int> g_lastAppliedRequestedBufferMs{-2};
 std::atomic<HHOOK> g_uiHook{};
 std::atomic<DWORD> g_uiHookThreadId{};
 std::atomic<std::uint64_t> g_transportEpoch{};
 std::atomic<std::uint64_t> g_activeSeekEpoch{};
 std::atomic<std::uintptr_t> g_activeSeekOwner{};
 std::atomic<ULONGLONG> g_lastSkipPointerTick{};
+std::atomic<ULONGLONG> g_lastTransportAttachTick{};
 std::deque<Message> g_transportPending;
 std::vector<ObserverRef> g_transportButtonObservers;
 std::vector<ObserverRef> g_skipBackObservers;
@@ -81,6 +84,7 @@ std::vector<ObserverRef> g_scrubberThumbObservers;
 std::vector<ObserverRef> g_transportPopupObservers;
 std::vector<WindowObserverRef> g_transportWindowObservers;
 std::atomic<bool> g_transportAttachScheduled{};
+std::atomic<bool> g_nowPlayingAttached{};
 std::uintptr_t g_lastTrackRowPressIdentity{};
 std::uint64_t g_lastTrackRowPressEpoch{};
 ULONGLONG g_lastTrackRowPressTick{};
@@ -88,6 +92,7 @@ HWINEVENTHOOK g_windowLifecycleHook{};
 HWND g_mainWindow{};
 winrt::weak_ref<Controls::ToggleSwitch> g_toggleSettings;
 winrt::weak_ref<Controls::ToggleSwitch> g_toggleNowPlaying;
+winrt::weak_ref<Controls::TextBlock> g_settingsStatusText;
 winrt::weak_ref<Controls::TextBox> g_hardwareBufferBox;
 winrt::weak_ref<Controls::ComboBox> g_dacComboSettings;
 winrt::weak_ref<Controls::ComboBox> g_dacComboNowPlaying;
@@ -99,18 +104,29 @@ struct EndpointItem {
 };
 std::mutex g_endpointsMutex;
 std::vector<EndpointItem> g_endpoints;
+std::atomic<std::uint64_t> g_endpointsVersion{0};
 std::atomic<bool> g_hasPendingEndpoint{false};
 std::wstring g_pendingEndpointId;
 std::atomic<bool> g_suppressEndpointCombo{false};
+
+// Chunk reassembly state owned exclusively by PipeThread.
+std::uint64_t g_endpointChunkGeneration{};
+std::uint8_t g_endpointChunkTotal{};
+std::vector<std::wstring> g_endpointChunks;
+std::vector<bool> g_endpointChunkPresent;
 
 Microsoft::UI::Dispatching::DispatcherQueue g_dispatcher{nullptr};
 Microsoft::UI::Dispatching::DispatcherQueueTimer g_statusRefreshTimer{nullptr};
 
 void AttachTransportObservers();
 void AttachOrRefreshToggle();
-void ScheduleTransportObserverAttach();
+void ScheduleTransportObserverAttach(bool force = false);
 void ScheduleStatusRefresh();
 LRESULT CALLBACK UiThreadHook(int code, WPARAM wParam, LPARAM lParam);
+
+void WakePipeThread() noexcept {
+    if (g_pipeWakeEvent) SetEvent(g_pipeWakeEvent);
+}
 
 bool ArmUiThreadRefresh(HWND window) {
     if (!window || !IsWindow(window)) return false;
@@ -251,8 +267,9 @@ Message StatusSnapshot() {
 }
 
 bool SendEnabled(bool enabled) {
-    if (!g_connected.load()) return false;
-    g_pendingEnabled.store(enabled ? 1 : 0);
+    if (!g_connected.load(std::memory_order_acquire)) return false;
+    g_pendingEnabled.store(enabled ? 1 : 0, std::memory_order_release);
+    WakePipeThread();
     return true;
 }
 
@@ -260,38 +277,28 @@ bool SendHardwareBuffer(std::uint32_t milliseconds) {
     // Keep the requested value across a transient Broker disconnect. The pipe
     // thread sends it immediately when connected and retains it until the
     // Broker echoes the value after verifying the INI write.
-    g_requestedHardwareBufferMs.store(static_cast<int>(milliseconds));
-    g_pendingHardwareBufferMs.store(static_cast<int>(milliseconds));
-    g_hardwareBufferAckDeadlineTick.store(0);
+    g_requestedHardwareBufferMs.store(static_cast<int>(milliseconds), std::memory_order_release);
+    g_pendingHardwareBufferMs.store(static_cast<int>(milliseconds), std::memory_order_release);
+    g_hardwareBufferAckDeadlineTick.store(0, std::memory_order_release);
+    WakePipeThread();
     return true;
-}
-
-bool TrySendConnectedMessage(const Message& message) {
-    if (!g_connected.load(std::memory_order_acquire)) return false;
-    std::lock_guard pipeLock(g_pipeMutex);
-    if (g_pipe == INVALID_HANDLE_VALUE) return false;
-    std::lock_guard writeLock(g_pipeWriteMutex);
-    return WriteMessage(g_pipe, message);
 }
 
 bool SendEndpoint(const std::wstring& endpointId) {
-    auto message = NewMessage(MessageType::SetEndpoint, Role::Ui);
-    message.uiPid = GetCurrentProcessId();
-    wcsncpy_s(message.selectedEndpointId, endpointId.c_str(), _TRUNCATE);
-    if (TrySendConnectedMessage(message)) {
-        Log(L"endpoint sent immediate id=" + endpointId);
-        return true;
+    // Always dispatch asynchronously on PipeThread so the WinUI UI thread
+    // never blocks on named-pipe I/O.
+    {
+        std::lock_guard lock(g_endpointMutex);
+        g_pendingEndpointId = endpointId;
     }
-    std::lock_guard lock(g_endpointMutex);
-    g_pendingEndpointId = endpointId;
-    g_hasPendingEndpoint.store(true);
+    g_hasPendingEndpoint.store(true, std::memory_order_release);
+    WakePipeThread();
     return true;
 }
 
-void ParseAndApplyEndpointList(const wchar_t* raw) {
-    if (!raw) return;
+void ParseAndApplyEndpointListText(const std::wstring& combined) {
     std::vector<EndpointItem> list;
-    std::wistringstream stream(raw);
+    std::wistringstream stream(combined);
     std::wstring line;
     while (std::getline(stream, line)) {
         if (line.empty()) continue;
@@ -305,12 +312,55 @@ void ParseAndApplyEndpointList(const wchar_t* raw) {
             }
         }
     }
+    const std::size_t count = list.size();
     {
         std::lock_guard lock(g_endpointsMutex);
         g_endpoints = std::move(list);
     }
-    Log(L"parsed endpoint list count=" + std::to_wstring(g_endpoints.size()));
+    g_endpointsVersion.fetch_add(1, std::memory_order_acq_rel);
+    Log(L"parsed endpoint list count=" + std::to_wstring(count));
     ScheduleStatusRefresh();
+}
+
+void HandleEndpointListChunk(const Message& incoming) {
+    const std::uint8_t total = incoming.chunkCount == 0 ? 1u : incoming.chunkCount;
+    const std::uint8_t index = incoming.chunkIndex;
+    if (index >= total) return;
+
+    if (total == 1) {
+        g_endpointChunkGeneration = incoming.generation;
+        g_endpointChunkTotal = 0;
+        g_endpointChunks.clear();
+        g_endpointChunkPresent.clear();
+        ParseAndApplyEndpointListText(incoming.detail);
+        return;
+    }
+
+    if (incoming.generation != g_endpointChunkGeneration || total != g_endpointChunkTotal) {
+        g_endpointChunkGeneration = incoming.generation;
+        g_endpointChunkTotal = total;
+        g_endpointChunks.assign(total, std::wstring{});
+        g_endpointChunkPresent.assign(total, false);
+    }
+    g_endpointChunks[index] = incoming.detail;
+    g_endpointChunkPresent[index] = true;
+
+    const bool complete = std::all_of(
+        g_endpointChunkPresent.begin(), g_endpointChunkPresent.end(),
+        [](bool present) { return present; });
+    if (!complete) return;
+
+    std::wstring combined;
+    for (std::size_t i = 0; i < g_endpointChunks.size(); ++i) {
+        if (!g_endpointChunks[i].empty()) {
+            if (!combined.empty()) combined += L'\n';
+            combined += g_endpointChunks[i];
+        }
+    }
+    g_endpointChunkTotal = 0;
+    g_endpointChunks.clear();
+    g_endpointChunkPresent.clear();
+    ParseAndApplyEndpointListText(combined);
 }
 
 void ApplyEndpointsToCombo(const Controls::ComboBox& combo) {
@@ -419,17 +469,15 @@ void QueueTransport(std::wstring_view action, std::uint64_t epoch = 0) {
     message.uiPid = GetCurrentProcessId();
     message.generation = epoch;
     wcsncpy_s(message.detail, action.data(), _TRUNCATE);
-    if (TrySendConnectedMessage(message)) {
-        Log(L"transport sent immediate action=" + std::wstring(action) +
-            L" epoch=" + std::to_wstring(epoch));
-        return;
-    }
     {
         std::lock_guard lock(g_transportMutex);
+        constexpr std::size_t kMaxPendingTransport = 64;
+        if (g_transportPending.size() >= kMaxPendingTransport) {
+            g_transportPending.pop_front();
+        }
         g_transportPending.push_back(message);
     }
-    Log(L"transport queued fallback action=" + std::wstring(action) +
-        L" epoch=" + std::to_wstring(epoch));
+    WakePipeThread();
 }
 
 void QueueSkipIntent(bool pointerEvent) {
@@ -775,20 +823,14 @@ Controls::Border FindRenderedCardBorder(const Controls::ToggleSwitch& toggle,
     return best;
 }
 
-Controls::TextBlock FindStatusText(const Controls::ToggleSwitch& toggle) {
-    if (!toggle) return nullptr;
-    try {
-        auto current = Media::VisualTreeHelper::GetParent(toggle);
-        while (current) {
-            if (auto found = FindByName(current, L"AMExclusiveModeStatus")
-                                 .try_as<Controls::TextBlock>()) {
-                return found;
-            }
-            current = Media::VisualTreeHelper::GetParent(current);
-        }
-    } catch (...) {
-    }
-    return nullptr;
+Controls::TextBlock CachedSettingsStatusText() {
+    std::lock_guard lock(g_uiTargetMutex);
+    return g_settingsStatusText.get();
+}
+
+void RememberSettingsStatusText(const Controls::TextBlock& statusText) {
+    std::lock_guard lock(g_uiTargetMutex);
+    g_settingsStatusText = make_weak(statusText);
 }
 
 Media::Brush ThemeBrush(std::wstring_view key) {
@@ -814,7 +856,7 @@ void CollectTextBlocks(const Xaml::DependencyObject& node,
     }
 }
 
-void ApplyStatus(const Controls::ToggleSwitch& toggle) {
+void ApplyStatus(const Controls::ToggleSwitch& toggle, bool isNowPlaying = false) {
     const auto status = StatusSnapshot();
     const auto prior = g_lastLoggedGeneration.exchange(status.generation);
     if (prior != status.generation) {
@@ -829,33 +871,43 @@ void ApplyStatus(const Controls::ToggleSwitch& toggle) {
     g_suppressToggle.store(true);
     const bool desiredOn = status.enabledIntent != 0;
     if (toggle.IsOn() != desiredOn) {
-        g_programmaticToggleValue.store(desiredOn ? 1 : 0);
+        auto& marker = isNowPlaying ? g_programmaticToggleNowPlaying : g_programmaticToggleSettings;
+        marker.store(desiredOn ? 1 : 0, std::memory_order_release);
         toggle.IsOn(desiredOn);
     }
     const bool transition = status.state == RuntimeState::Probing ||
                             status.state == RuntimeState::Initializing ||
                             status.state == RuntimeState::AlignRetry ||
                             status.state == RuntimeState::DisablePending;
-    toggle.IsEnabled(!transition);
-    std::wstring presentation;
-    if (status.state == RuntimeState::Active) {
-        presentation = Localized(L"已启用", L"Enabled");
-        if (status.endpointName[0]) presentation += L" · " + std::wstring(status.endpointName);
-        if (status.format[0]) presentation += L" · " + std::wstring(status.format);
-    } else if (status.state == RuntimeState::DisablePending) {
-        presentation = Localized(L"正在恢复共享输出…", L"Restoring shared output…");
-    } else if (status.state == RuntimeState::Requested ||
-               status.state == RuntimeState::WaitingForStream) {
-        presentation = Localized(L"已开启 · 等待播放", L"Enabled · Waiting for playback");
-    } else if (status.enabledIntent) {
-        presentation = Localized(L"正在启用当前默认播放设备…",
-                                 L"Enabling the current default playback device…");
-    } else {
-        presentation = ErrorText(status.error);
+    const bool desiredEnabled = !transition;
+    if (toggle.IsEnabled() != desiredEnabled) {
+        toggle.IsEnabled(desiredEnabled);
     }
-    toggle.OnContent(nullptr);
-    toggle.OffContent(nullptr);
-    if (auto statusText = FindStatusText(toggle)) statusText.Text(presentation);
+    if (toggle.OnContent()) toggle.OnContent(nullptr);
+    if (toggle.OffContent()) toggle.OffContent(nullptr);
+    if (!isNowPlaying) {
+        if (auto statusText = CachedSettingsStatusText()) {
+            std::wstring presentation;
+            if (status.state == RuntimeState::Active) {
+                presentation = Localized(L"已启用", L"Enabled");
+                if (status.endpointName[0]) presentation += L" · " + std::wstring(status.endpointName);
+                if (status.format[0]) presentation += L" · " + std::wstring(status.format);
+            } else if (status.state == RuntimeState::DisablePending) {
+                presentation = Localized(L"正在恢复共享输出…", L"Restoring shared output…");
+            } else if (status.state == RuntimeState::Requested ||
+                       status.state == RuntimeState::WaitingForStream) {
+                presentation = Localized(L"已开启 · 等待播放", L"Enabled · Waiting for playback");
+            } else if (status.enabledIntent) {
+                presentation = Localized(L"正在启用当前默认播放设备…",
+                                         L"Enabling the current default playback device…");
+            } else {
+                presentation = ErrorText(status.error);
+            }
+            if (statusText.Text() != presentation) {
+                statusText.Text(presentation);
+            }
+        }
+    }
     g_suppressToggle.store(false);
 }
 
@@ -907,15 +959,17 @@ void CommitHardwareBuffer(const Controls::TextBox& input) {
         std::to_wstring(milliseconds));
 }
 
-void WireExclusiveToggle(const Controls::ToggleSwitch& toggle) {
-    toggle.Toggled([](winrt::Windows::Foundation::IInspectable const& sender,
-                      Xaml::RoutedEventArgs const&) {
+void WireExclusiveToggle(const Controls::ToggleSwitch& toggle, bool isNowPlaying = false) {
+    toggle.Toggled([isNowPlaying](winrt::Windows::Foundation::IInspectable const& sender,
+                                  Xaml::RoutedEventArgs const&) {
         if (g_suppressToggle.load()) return;
         auto control = sender.as<Controls::ToggleSwitch>();
         const bool enabled = control.IsOn();
-        int marker = g_programmaticToggleValue.load();
+        auto& markerAtom = isNowPlaying ? g_programmaticToggleNowPlaying : g_programmaticToggleSettings;
+        int marker = markerAtom.load(std::memory_order_acquire);
         if (marker == (enabled ? 1 : 0) &&
-            g_programmaticToggleValue.compare_exchange_strong(marker, -1)) {
+            markerAtom.compare_exchange_strong(marker, -1, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
             Log(std::wstring(L"ignored delayed programmatic toggle event enabled=") +
                 (enabled ? L"1" : L"0"));
             return;
@@ -930,19 +984,61 @@ void WireExclusiveToggle(const Controls::ToggleSwitch& toggle) {
         control.IsEnabled(false);
         if (!SendEnabled(enabled)) {
             g_suppressToggle.store(true);
-            g_programmaticToggleValue.store(0);
+            markerAtom.store(0, std::memory_order_release);
             control.IsOn(false);
             control.IsEnabled(true);
-            if (auto statusText = FindStatusText(control)) {
-                statusText.Text(Localized(L"独占音频组件无法启动",
-                                          L"The exclusive audio component could not start"));
+            if (!isNowPlaying) {
+                if (auto statusText = CachedSettingsStatusText()) {
+                    statusText.Text(Localized(L"独占音频组件无法启动",
+                                              L"The exclusive audio component could not start"));
+                }
             }
             g_suppressToggle.store(false);
         }
     });
 }
 
+void ApplyAllUiStatus(bool force) {
+    const auto status = StatusSnapshot();
+    const auto endpointsVersion = g_endpointsVersion.load(std::memory_order_acquire);
+    const auto requestedBuf = g_requestedHardwareBufferMs.load(std::memory_order_acquire);
+    if (!force &&
+        g_lastAppliedStatusGeneration.load(std::memory_order_acquire) == status.generation &&
+        g_lastAppliedEndpointsVersion.load(std::memory_order_acquire) == endpointsVersion &&
+        g_lastAppliedRequestedBufferMs.load(std::memory_order_acquire) == requestedBuf) {
+        return;
+    }
+    g_lastAppliedStatusGeneration.store(status.generation, std::memory_order_release);
+    g_lastAppliedEndpointsVersion.store(endpointsVersion, std::memory_order_release);
+    g_lastAppliedRequestedBufferMs.store(requestedBuf, std::memory_order_release);
+
+    winrt::weak_ref<Controls::ToggleSwitch> targetSettings;
+    winrt::weak_ref<Controls::ToggleSwitch> targetNowPlaying;
+    winrt::weak_ref<Controls::TextBox> hardwareBuffer;
+    winrt::weak_ref<Controls::ComboBox> dacSettings;
+    winrt::weak_ref<Controls::ComboBox> dacNowPlaying;
+    winrt::weak_ref<Controls::TextBlock> nowPlayingFormat;
+    {
+        std::lock_guard targetLock(g_uiTargetMutex);
+        targetSettings = g_toggleSettings;
+        targetNowPlaying = g_toggleNowPlaying;
+        hardwareBuffer = g_hardwareBufferBox;
+        dacSettings = g_dacComboSettings;
+        dacNowPlaying = g_dacComboNowPlaying;
+        nowPlayingFormat = g_nowPlayingFormatText;
+    }
+    if (auto control = targetSettings.get()) ApplyStatus(control, false);
+    if (auto control = targetNowPlaying.get()) ApplyStatus(control, true);
+    if (auto input = hardwareBuffer.get()) ApplyHardwareBufferStatus(input);
+    if (auto combo = dacSettings.get()) ApplyEndpointsToCombo(combo);
+    if (auto combo = dacNowPlaying.get()) ApplyEndpointsToCombo(combo);
+    if (auto text = nowPlayingFormat.get()) ApplyNowPlayingFormat(text);
+}
+
 void RememberToggle(const Controls::ToggleSwitch& toggle, bool isNowPlaying = false) {
+    if (isNowPlaying) {
+        g_nowPlayingAttached.store(static_cast<bool>(toggle), std::memory_order_release);
+    }
     std::lock_guard lock(g_uiTargetMutex);
     if (isNowPlaying) {
         g_toggleNowPlaying = make_weak(toggle);
@@ -953,33 +1049,13 @@ void RememberToggle(const Controls::ToggleSwitch& toggle, bool isNowPlaying = fa
     if (!g_dispatcher) g_dispatcher = current ? current : toggle.DispatcherQueue();
     if (!g_statusRefreshTimer && g_dispatcher) {
         g_statusRefreshTimer = g_dispatcher.CreateTimer();
-        g_statusRefreshTimer.Interval(std::chrono::milliseconds(250));
+        // Lightweight dirty-checked fallback timer (1000 ms). Normal updates
+        // are pushed immediately via ScheduleStatusRefresh() on IPC events.
+        g_statusRefreshTimer.Interval(std::chrono::milliseconds(1000));
         g_statusRefreshTimer.IsRepeating(true);
-        g_statusRefreshTimer.Tick([](auto&&, auto&&) {
-            winrt::weak_ref<Controls::ToggleSwitch> targetSettings;
-            winrt::weak_ref<Controls::ToggleSwitch> targetNowPlaying;
-            winrt::weak_ref<Controls::TextBox> hardwareBuffer;
-            winrt::weak_ref<Controls::ComboBox> dacSettings;
-            winrt::weak_ref<Controls::ComboBox> dacNowPlaying;
-            winrt::weak_ref<Controls::TextBlock> nowPlayingFormat;
-            {
-                std::lock_guard targetLock(g_uiTargetMutex);
-                targetSettings = g_toggleSettings;
-                targetNowPlaying = g_toggleNowPlaying;
-                hardwareBuffer = g_hardwareBufferBox;
-                dacSettings = g_dacComboSettings;
-                dacNowPlaying = g_dacComboNowPlaying;
-                nowPlayingFormat = g_nowPlayingFormatText;
-            }
-            if (auto control = targetSettings.get()) ApplyStatus(control);
-            if (auto control = targetNowPlaying.get()) ApplyStatus(control);
-            if (auto input = hardwareBuffer.get()) ApplyHardwareBufferStatus(input);
-            if (auto combo = dacSettings.get()) ApplyEndpointsToCombo(combo);
-            if (auto combo = dacNowPlaying.get()) ApplyEndpointsToCombo(combo);
-            if (auto text = nowPlayingFormat.get()) ApplyNowPlayingFormat(text);
-        });
+        g_statusRefreshTimer.Tick([](auto&&, auto&&) { ApplyAllUiStatus(false); });
         g_statusRefreshTimer.Start();
-        Log(L"UI status refresh timer started intervalMs=250");
+        Log(L"UI status refresh timer started intervalMs=1000 (dirty-checked)");
     }
 }
 
@@ -992,38 +1068,27 @@ void RememberHardwareBufferBox(const Controls::TextBox& input) {
 }
 
 void ScheduleStatusRefresh() {
-    winrt::weak_ref<Controls::ToggleSwitch> toggleSettings;
-    winrt::weak_ref<Controls::ToggleSwitch> toggleNowPlaying;
-    winrt::weak_ref<Controls::TextBox> hardwareBuffer;
-    winrt::weak_ref<Controls::ComboBox> dacSettings;
-    winrt::weak_ref<Controls::ComboBox> dacNowPlaying;
-    winrt::weak_ref<Controls::TextBlock> nowPlayingFormat;
     Microsoft::UI::Dispatching::DispatcherQueue dispatcher{nullptr};
     {
         std::lock_guard lock(g_uiTargetMutex);
-        toggleSettings = g_toggleSettings;
-        toggleNowPlaying = g_toggleNowPlaying;
-        hardwareBuffer = g_hardwareBufferBox;
-        dacSettings = g_dacComboSettings;
-        dacNowPlaying = g_dacComboNowPlaying;
-        nowPlayingFormat = g_nowPlayingFormatText;
         dispatcher = g_dispatcher;
     }
     if (dispatcher) {
-        dispatcher.TryEnqueue([toggleSettings, toggleNowPlaying, hardwareBuffer, dacSettings, dacNowPlaying, nowPlayingFormat] {
-            if (auto control = toggleSettings.get()) ApplyStatus(control);
-            if (auto control = toggleNowPlaying.get()) ApplyStatus(control);
-            if (auto input = hardwareBuffer.get()) ApplyHardwareBufferStatus(input);
-            if (auto combo = dacSettings.get()) ApplyEndpointsToCombo(combo);
-            if (auto combo = dacNowPlaying.get()) ApplyEndpointsToCombo(combo);
-            if (auto text = nowPlayingFormat.get()) ApplyNowPlayingFormat(text);
-        });
+        dispatcher.TryEnqueue([] { ApplyAllUiStatus(true); });
     }
 }
 
-void ScheduleTransportObserverAttach() {
+void ScheduleTransportObserverAttach(bool force) {
+    const auto now = GetTickCount64();
+    if (!force) {
+        const auto last = g_lastTransportAttachTick.load(std::memory_order_acquire);
+        if (last != 0 && now >= last && now - last < 350) {
+            return;
+        }
+    }
     auto dispatcher = Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
     if (!dispatcher) {
+        g_lastTransportAttachTick.store(now, std::memory_order_release);
         AttachTransportObservers();
         return;
     }
@@ -1033,8 +1098,10 @@ void ScheduleTransportObserverAttach() {
         return;
     }
     if (!dispatcher.TryEnqueue([] {
+            g_lastTransportAttachTick.store(GetTickCount64(), std::memory_order_release);
             g_transportAttachScheduled.store(false, std::memory_order_release);
             AttachTransportObservers();
+            AttachOrRefreshToggle();
         })) {
         g_transportAttachScheduled.store(false, std::memory_order_release);
     }
@@ -1042,27 +1109,41 @@ void ScheduleTransportObserverAttach() {
 
 void AttachTransportWindowLifecycle(const Xaml::Window& window) {
     if (!window || !RememberTransportWindow(window)) return;
-    window.Activated([](auto&&, auto&&) { ScheduleTransportObserverAttach(); });
-    window.VisibilityChanged([](auto&&, auto&&) { ScheduleTransportObserverAttach(); });
+    window.Activated([](auto&&, auto&&) { ScheduleTransportObserverAttach(true); });
+    window.VisibilityChanged([](auto&&, auto&&) { ScheduleTransportObserverAttach(true); });
     window.Closed([](auto&&, auto&&) {
         CommitSeekGesture(0, L"window-closed");
-        ScheduleTransportObserverAttach();
+        ScheduleTransportObserverAttach(true);
     });
 }
 
 void AttachTransportPopupLifecycle(const Primitives::Popup& popup) {
     if (!popup || !RememberObserver(g_transportPopupObservers, popup)) return;
-    popup.Opened([](auto&&, auto&&) { ScheduleTransportObserverAttach(); });
+    popup.Opened([](auto&&, auto&&) { ScheduleTransportObserverAttach(true); });
     popup.Closed([](auto&&, auto&&) {
         CommitSeekGesture(0, L"popup-closed");
-        ScheduleTransportObserverAttach();
+        ScheduleTransportObserverAttach(true);
     });
 }
 
 void AttachNowPlayingDacSelector(const Xaml::DependencyObject& content, const Xaml::Window& /*window*/) {
     if (!content) return;
-    if (FindByName(content, L"AMExclusiveNowPlayingDacCombo")) {
-        if (auto existing = FindByName(content, L"AMExclusiveNowPlayingDacCombo").try_as<Controls::ComboBox>()) {
+    // Fast path: if our Now Playing controls are already attached and alive,
+    // skip the full visual tree scan.
+    {
+        winrt::weak_ref<Controls::ComboBox> existingComboRef;
+        winrt::weak_ref<Controls::ToggleSwitch> existingToggleRef;
+        {
+            std::lock_guard lock(g_uiTargetMutex);
+            existingComboRef = g_dacComboNowPlaying;
+            existingToggleRef = g_toggleNowPlaying;
+        }
+        if (existingComboRef.get() && existingToggleRef.get()) {
+            return;
+        }
+    }
+    if (auto existingNode = FindByName(content, L"AMExclusiveNowPlayingDacCombo")) {
+        if (auto existing = existingNode.try_as<Controls::ComboBox>()) {
             RememberEndpointCombo(existing, true);
             ApplyEndpointsToCombo(existing);
         }
@@ -1072,7 +1153,7 @@ void AttachNowPlayingDacSelector(const Xaml::DependencyObject& content, const Xa
         }
         if (auto existingToggle = FindByName(content, L"AMExclusiveNowPlayingToggle").try_as<Controls::ToggleSwitch>()) {
             RememberToggle(existingToggle, true);
-            ApplyStatus(existingToggle);
+            ApplyStatus(existingToggle, true);
         }
         return;
     }
@@ -1161,13 +1242,14 @@ void AttachNowPlayingDacSelector(const Xaml::DependencyObject& content, const Xa
         box_value(hstring(Localized(L"WASAPI 独占输出开关",
                                     L"WASAPI Exclusive output toggle"))));
 
-    nowPlayingToggleLabel.Tapped([nowPlayingToggle](auto&&, auto&&) {
-        if (nowPlayingToggle.IsEnabled()) {
-            nowPlayingToggle.IsOn(!nowPlayingToggle.IsOn());
+    auto weakNowPlayingToggle = winrt::make_weak(nowPlayingToggle);
+    nowPlayingToggleLabel.Tapped([weakNowPlayingToggle](auto&&, auto&&) {
+        if (auto live = weakNowPlayingToggle.get(); live && live.IsEnabled()) {
+            live.IsOn(!live.IsOn());
         }
     });
 
-    WireExclusiveToggle(nowPlayingToggle);
+    WireExclusiveToggle(nowPlayingToggle, true);
 
     Controls::ComboBox nowPlayingCombo;
     nowPlayingCombo.Name(L"AMExclusiveNowPlayingDacCombo");
@@ -1204,15 +1286,23 @@ void AttachNowPlayingDacSelector(const Xaml::DependencyObject& content, const Xa
         stack.Children().Append(nowPlayingCombo);
         stack.Children().Append(nowPlayingFormatText);
     } else {
-        anchorPanel.Children().Append(nowPlayingToggleLabel);
-        anchorPanel.Children().Append(nowPlayingToggle);
-        anchorPanel.Children().Append(nowPlayingCombo);
-        anchorPanel.Children().Append(nowPlayingFormatText);
+        // Non-StackPanel anchors (e.g., Grid fallback) would stack raw children
+        // in cell (0,0). Group them inside a horizontal StackPanel container.
+        Controls::StackPanel group;
+        group.Name(L"AMExclusiveNowPlayingGroup");
+        group.Orientation(Controls::Orientation::Horizontal);
+        group.VerticalAlignment(Xaml::VerticalAlignment::Center);
+        group.HorizontalAlignment(Xaml::HorizontalAlignment::Right);
+        group.Children().Append(nowPlayingToggleLabel);
+        group.Children().Append(nowPlayingToggle);
+        group.Children().Append(nowPlayingCombo);
+        group.Children().Append(nowPlayingFormatText);
+        anchorPanel.Children().Append(group);
     }
     RememberToggle(nowPlayingToggle, true);
     RememberEndpointCombo(nowPlayingCombo, true);
     RememberNowPlayingFormatText(nowPlayingFormatText);
-    ApplyStatus(nowPlayingToggle);
+    ApplyStatus(nowPlayingToggle, true);
     ApplyEndpointsToCombo(nowPlayingCombo);
     ApplyNowPlayingFormat(nowPlayingFormatText);
     Log(L"Now playing Exclusive toggle, DAC selector and format display attached to transport panel");
@@ -1425,9 +1515,13 @@ void AttachOrRefreshToggle() {
         if (!page) return;
 
         if (auto existing = FindByName(page, L"AMExclusiveModeToggle")) {
+            if (auto statusText = FindByName(page, L"AMExclusiveModeStatus")
+                                      .try_as<Controls::TextBlock>()) {
+                RememberSettingsStatusText(statusText);
+            }
             if (auto toggle = existing.try_as<Controls::ToggleSwitch>()) {
-                RememberToggle(toggle);
-                ApplyStatus(toggle);
+                RememberToggle(toggle, false);
+                ApplyStatus(toggle, false);
             }
             if (auto input = FindByName(page, L"AMExclusiveHardwareBufferInput")
                                  .try_as<Controls::TextBox>()) {
@@ -1765,10 +1859,11 @@ void AttachOrRefreshToggle() {
         endpointCard.MaxWidth(card.MaxWidth());
         target.Children().Append(endpointCard);
 
-        RememberToggle(toggle);
+        RememberSettingsStatusText(statusText);
+        RememberToggle(toggle, false);
         RememberHardwareBufferBox(bufferInput);
         RememberEndpointCombo(endpointCombo);
-        ApplyStatus(toggle);
+        ApplyStatus(toggle, false);
         ApplyHardwareBufferStatus(bufferInput);
         ApplyEndpointsToCombo(endpointCombo);
         Log(L"Exclusive mode settings card attached to PlaybackSettingsPage");
@@ -1814,13 +1909,14 @@ bool StartBrokerIfNeeded() {
 
 DWORD WINAPI PipeThread(void*) {
     const auto name = PipeName();
+    HANDLE writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     for (;;) {
         if (!StartBrokerIfNeeded()) {
             Sleep(1000);
             continue;
         }
         HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                  OPEN_EXISTING, 0, nullptr);
+                                  OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
             Sleep(1000);
             continue;
@@ -1831,143 +1927,146 @@ DWORD WINAPI PipeThread(void*) {
             Sleep(1000);
             continue;
         }
-        {
-            std::lock_guard lock(g_pipeMutex);
-            g_pipe = pipe;
-            auto hello = NewMessage(MessageType::Hello, Role::Ui);
-            hello.uiPid = GetCurrentProcessId();
-            if (!WriteMessage(pipe, hello)) {
-                g_pipe = INVALID_HANDLE_VALUE;
-                CloseHandle(pipe);
-                continue;
-            }
-            g_connected.store(true);
+        auto hello = NewMessage(MessageType::Hello, Role::Ui);
+        hello.uiPid = GetCurrentProcessId();
+        if (!WriteMessageOverlapped(pipe, hello, writeEvent)) {
+            CloseHandle(pipe);
+            Sleep(1000);
+            continue;
         }
+        g_connected.store(true, std::memory_order_release);
         Log(L"UI broker IPC connected");
-        if (const int requested = g_requestedHardwareBufferMs.load(); requested >= 0) {
-            g_pendingHardwareBufferMs.store(requested);
-            g_hardwareBufferAckDeadlineTick.store(0);
+        if (const int requested = g_requestedHardwareBufferMs.load(std::memory_order_acquire);
+            requested >= 0) {
+            g_pendingHardwareBufferMs.store(requested, std::memory_order_release);
+            g_hardwareBufferAckDeadlineTick.store(0, std::memory_order_release);
         }
-        Message incoming{};
-        for (;;) {
-            Message transport{};
-            bool hasTransport{};
-            {
-                std::lock_guard lock(g_transportMutex);
-                if (!g_transportPending.empty()) {
-                    transport = g_transportPending.front();
-                    g_transportPending.pop_front();
-                    hasTransport = true;
-                }
-            }
-            if (hasTransport) {
-                bool written{};
-                {
-                    std::lock_guard writeLock(g_pipeWriteMutex);
-                    written = WriteMessage(pipe, transport);
-                }
-                if (!written) {
-                    std::lock_guard lock(g_transportMutex);
-                    g_transportPending.push_front(transport);
-                    break;
-                }
-            }
 
-            const int pending = g_pendingEnabled.exchange(-1);
-            if (pending >= 0) {
-                auto message = NewMessage(MessageType::SetEnabled, Role::Ui);
-                message.uiPid = GetCurrentProcessId();
-                message.enabledIntent = pending ? 1 : 0;
-                bool written{};
-                {
-                    std::lock_guard writeLock(g_pipeWriteMutex);
-                    written = WriteMessage(pipe, message);
+        AsyncMessageReader reader(pipe);
+        if (reader.IsValid()) {
+            HANDLE waitHandles[2] = {reader.Event(), g_pipeWakeEvent};
+            const DWORD handleCount = g_pipeWakeEvent ? 2u : 1u;
+            bool alive = true;
+            while (alive) {
+                // Drain all pending transport intents in order.
+                for (;;) {
+                    Message transport{};
+                    {
+                        std::lock_guard lock(g_transportMutex);
+                        if (g_transportPending.empty()) break;
+                        transport = g_transportPending.front();
+                        g_transportPending.pop_front();
+                    }
+                    if (!WriteMessageOverlapped(pipe, transport, writeEvent)) {
+                        std::lock_guard lock(g_transportMutex);
+                        g_transportPending.push_front(transport);
+                        alive = false;
+                        break;
+                    }
                 }
-                if (!written) {
-                    g_pendingEnabled.store(pending);
-                    break;
+                if (!alive) break;
+
+                const int pending = g_pendingEnabled.exchange(-1, std::memory_order_acq_rel);
+                if (pending >= 0) {
+                    auto message = NewMessage(MessageType::SetEnabled, Role::Ui);
+                    message.uiPid = GetCurrentProcessId();
+                    message.enabledIntent = pending ? 1 : 0;
+                    if (!WriteMessageOverlapped(pipe, message, writeEvent)) {
+                        g_pendingEnabled.store(pending, std::memory_order_release);
+                        break;
+                    }
                 }
-            }
-            const int pendingHardwareBufferMs = g_pendingHardwareBufferMs.exchange(-1);
-            if (pendingHardwareBufferMs >= 0) {
-                auto message = NewMessage(MessageType::SetHardwareBuffer, Role::Ui);
-                message.uiPid = GetCurrentProcessId();
-                message.hardwareBufferMs =
-                    static_cast<std::uint32_t>(pendingHardwareBufferMs);
-                bool written{};
-                {
-                    std::lock_guard writeLock(g_pipeWriteMutex);
-                    written = WriteMessage(pipe, message);
+
+                const int pendingHardwareBufferMs =
+                    g_pendingHardwareBufferMs.exchange(-1, std::memory_order_acq_rel);
+                if (pendingHardwareBufferMs >= 0) {
+                    auto message = NewMessage(MessageType::SetHardwareBuffer, Role::Ui);
+                    message.uiPid = GetCurrentProcessId();
+                    message.hardwareBufferMs =
+                        static_cast<std::uint32_t>(pendingHardwareBufferMs);
+                    if (!WriteMessageOverlapped(pipe, message, writeEvent)) {
+                        g_pendingHardwareBufferMs.store(pendingHardwareBufferMs,
+                                                        std::memory_order_release);
+                        break;
+                    }
+                    g_hardwareBufferAckDeadlineTick.store(GetTickCount64() + 1000,
+                                                          std::memory_order_release);
                 }
-                if (!written) {
-                    g_pendingHardwareBufferMs.store(pendingHardwareBufferMs);
-                    break;
+
+                if (g_hasPendingEndpoint.exchange(false, std::memory_order_acq_rel)) {
+                    std::wstring pendingId;
+                    {
+                        std::lock_guard lock(g_endpointMutex);
+                        pendingId = g_pendingEndpointId;
+                    }
+                    auto message = NewMessage(MessageType::SetEndpoint, Role::Ui);
+                    message.uiPid = GetCurrentProcessId();
+                    wcsncpy_s(message.selectedEndpointId, pendingId.c_str(), _TRUNCATE);
+                    if (!WriteMessageOverlapped(pipe, message, writeEvent)) {
+                        std::lock_guard lock(g_endpointMutex);
+                        g_pendingEndpointId = pendingId;
+                        g_hasPendingEndpoint.store(true, std::memory_order_release);
+                        break;
+                    }
+                    Log(L"endpoint sent id=" + pendingId);
                 }
-                g_hardwareBufferAckDeadlineTick.store(GetTickCount64() + 1000);
-            }
-            if (g_hasPendingEndpoint.exchange(false)) {
-                std::wstring pendingId;
-                {
-                    std::lock_guard lock(g_endpointMutex);
-                    pendingId = g_pendingEndpointId;
-                }
-                auto message = NewMessage(MessageType::SetEndpoint, Role::Ui);
-                message.uiPid = GetCurrentProcessId();
-                wcsncpy_s(message.selectedEndpointId, pendingId.c_str(), _TRUNCATE);
-                bool written{};
-                {
-                    std::lock_guard writeLock(g_pipeWriteMutex);
-                    written = WriteMessage(pipe, message);
-                }
-                if (!written) {
-                    std::lock_guard lock(g_endpointMutex);
-                    g_pendingEndpointId = pendingId;
-                    g_hasPendingEndpoint.store(true);
-                    break;
-                }
-            }
-            if (!ReadMessageTimeout(pipe, incoming, 100)) {
-                if (GetLastError() == ERROR_TIMEOUT) {
-                    const int requested = g_requestedHardwareBufferMs.load();
-                    const auto deadline = g_hardwareBufferAckDeadlineTick.load();
-                    if (requested >= 0 && deadline != 0 && GetTickCount64() >= deadline) {
-                        int empty = -1;
-                        if (g_pendingHardwareBufferMs.compare_exchange_strong(empty, requested)) {
-                            g_hardwareBufferAckDeadlineTick.store(0);
-                            Log(L"hardware buffer confirmation timed out; retry queued milliseconds=" +
+
+                Message incoming{};
+                const auto poll = reader.Poll(incoming);
+                if (poll == ReadPollResult::Disconnected) break;
+                if (poll == ReadPollResult::MessageReady) {
+                    if (incoming.type == MessageType::StatusChanged) {
+                        {
+                            std::lock_guard lock(g_statusMutex);
+                            g_status = incoming;
+                        }
+                        const int requested =
+                            g_requestedHardwareBufferMs.load(std::memory_order_acquire);
+                        if (requested >= 0 &&
+                            incoming.hardwareBufferMs == static_cast<std::uint32_t>(requested)) {
+                            g_requestedHardwareBufferMs.store(-1, std::memory_order_release);
+                            g_hardwareBufferAckDeadlineTick.store(0, std::memory_order_release);
+                            g_hardwareBufferInputDirty.store(false, std::memory_order_release);
+                            Log(L"hardware buffer confirmed milliseconds=" +
                                 std::to_wstring(requested));
                         }
+                        ScheduleStatusRefresh();
+                    } else if (incoming.type == MessageType::EndpointList) {
+                        HandleEndpointListChunk(incoming);
+                    } else if (incoming.type == MessageType::Goodbye) {
+                        break;
                     }
                     continue;
                 }
-                break;
-            }
-            if (incoming.type == MessageType::StatusChanged) {
-                {
-                    std::lock_guard lock(g_statusMutex);
-                    g_status = incoming;
+
+                // Wait indefinitely when idle; wake immediately on pipe read or
+                // UI outbound event, or at hardware-buffer ACK deadline if pending.
+                DWORD waitMs = INFINITE;
+                const int requested = g_requestedHardwareBufferMs.load(std::memory_order_acquire);
+                const auto deadline =
+                    g_hardwareBufferAckDeadlineTick.load(std::memory_order_acquire);
+                if (requested >= 0 && deadline != 0) {
+                    const auto now = GetTickCount64();
+                    waitMs = now >= deadline ? 0u : static_cast<DWORD>(deadline - now);
                 }
-                const int requested = g_requestedHardwareBufferMs.load();
-                if (requested >= 0 &&
-                    incoming.hardwareBufferMs == static_cast<std::uint32_t>(requested)) {
-                    g_requestedHardwareBufferMs.store(-1);
-                    g_hardwareBufferAckDeadlineTick.store(0);
-                    g_hardwareBufferInputDirty.store(false);
-                    Log(L"hardware buffer confirmed milliseconds=" +
-                        std::to_wstring(requested));
+                const DWORD wait = WaitForMultipleObjects(handleCount, waitHandles, FALSE, waitMs);
+                if (wait == WAIT_TIMEOUT) {
+                    int empty = -1;
+                    if (requested >= 0 &&
+                        g_pendingHardwareBufferMs.compare_exchange_strong(
+                            empty, requested, std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        g_hardwareBufferAckDeadlineTick.store(0, std::memory_order_release);
+                        Log(L"hardware buffer confirmation timed out; retry queued milliseconds=" +
+                            std::to_wstring(requested));
+                    }
+                } else if (wait == WAIT_FAILED) {
+                    break;
                 }
-                ScheduleStatusRefresh();
-            } else if (incoming.type == MessageType::EndpointList) {
-                ParseAndApplyEndpointList(incoming.detail);
-            } else if (incoming.type == MessageType::Goodbye) {
-                break;
             }
+            reader.CancelAndWait();
         }
-        {
-            std::lock_guard lock(g_pipeMutex);
-            if (g_pipe == pipe) g_pipe = INVALID_HANDLE_VALUE;
-            g_connected.store(false);
-        }
+        g_connected.store(false, std::memory_order_release);
         CloseHandle(pipe);
         Log(L"UI broker IPC disconnected");
         Sleep(1000);
@@ -1978,6 +2077,7 @@ DWORD WINAPI BootstrapThread(void*) {
     wchar_t modulePath[MAX_PATH]{};
     GetModuleFileNameW(g_module, modulePath, static_cast<DWORD>(std::size(modulePath)));
     g_logPath = std::filesystem::path(modulePath).parent_path() / L"am-exclusive-ui.log";
+    g_pipeWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     {
         std::lock_guard lock(g_statusMutex);
         g_status = NewMessage(MessageType::StatusChanged, Role::Ui);
@@ -1992,9 +2092,14 @@ DWORD WINAPI BootstrapThread(void*) {
     Log(L"UI window lifecycle WinEvent hook=" +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(g_windowLifecycleHook)));
 
+    bool initialArmed = false;
     for (;;) {
+        const bool attached = g_nowPlayingAttached.load(std::memory_order_acquire);
+        // Once attached, rely on WinEvent hooks and debounced UI lifecycle events;
+        // only fall back to a light 15-second check instead of 5-second hook churn.
+        const DWORD waitMs = (initialArmed && attached) ? 15000u : 2000u;
         const DWORD wait = MsgWaitForMultipleObjects(
-            0, nullptr, FALSE, 5000, QS_ALLINPUT);
+            0, nullptr, FALSE, waitMs, QS_ALLINPUT);
         if (wait == WAIT_OBJECT_0) {
             MSG message{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -2002,8 +2107,14 @@ DWORD WINAPI BootstrapThread(void*) {
                 DispatchMessageW(&message);
             }
         }
-        if (!g_mainWindow || !IsWindow(g_mainWindow)) g_mainWindow = FindMainWindow();
-        if (g_mainWindow) (void)ArmUiThreadRefresh(g_mainWindow);
+        const bool windowChanged = !g_mainWindow || !IsWindow(g_mainWindow);
+        if (windowChanged) {
+            g_mainWindow = FindMainWindow();
+            g_nowPlayingAttached.store(false, std::memory_order_release);
+        }
+        if (g_mainWindow && (!initialArmed || windowChanged || !attached)) {
+            if (ArmUiThreadRefresh(g_mainWindow)) initialArmed = true;
+        }
     }
 }
 

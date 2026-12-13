@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace ammod::audio_v2 {
 namespace {
@@ -661,7 +662,6 @@ void AudioCoreRuntime::OnAudioUnitStarted(void* unit) noexcept {
     ExtendSeekQuietPeriodLocked();
     graphPaused_ = false;
     graphControlPending_ = false;
-    coordinator_.SetSinkResumeBlocked(false);
     if (!graphUnit_) {
         graphUnit_ = unit;
         graphStarted_ = true;
@@ -766,10 +766,15 @@ void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t* en
     nativeClient_.store(client, std::memory_order_release);
     nativeInitialized_ = true;
     nativeStarted_ = false;
-    nativeEndpoint_ = endpoint ? endpoint : L"";
+    try {
+        nativeEndpoint_ = endpoint ? endpoint : L"";
+    } catch (const std::bad_alloc&) {
+        nativeEndpoint_.clear();
+    }
     if (format && format->nSamplesPerSec >= 8000 && format->nSamplesPerSec <= 768000) {
-        nativeClientRate_ = format->nSamplesPerSec;
-        nativeClientChannels_ = format->nChannels ? format->nChannels : 2u;
+        nativeClientRate_.store(format->nSamplesPerSec, std::memory_order_release);
+        nativeClientChannels_.store(format->nChannels ? format->nChannels : 2u,
+                                    std::memory_order_release);
     }
     Wake();
 }
@@ -1147,23 +1152,29 @@ DWORD WINAPI AudioCoreRuntime::WorkerThunk(void* context) noexcept {
 }
 
 DWORD AudioCoreRuntime::WorkerMain() noexcept {
+    const HRESULT coInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool coUninit = (coInit == S_OK || coInit == S_FALSE);
+
     while (!workerStop_.load(std::memory_order_acquire)) {
         if (wakeEvent_) WaitForSingleObject(wakeEvent_, 50);
         if (workerStop_.load(std::memory_order_acquire)) break;
         if (!UiEnabled()) {
             // Keep the classifier observable in the control group without
             // activating any v2 graph, queue, sink or native-output gate.
-            // The lock also keeps the Stats() snapshot consistent with the
-            // control-thread retirement path.
-            std::lock_guard lock(controlMutex_);
-            if (UiEnabled()) continue;
-            const auto now = GetTickCount64();
-            if (nextDiagnosticTelemetryTick_ == 0 || now >= nextDiagnosticTelemetryTick_) {
-                nextDiagnosticTelemetryTick_ = now + 5000;
-                Emit(AudioCoreRuntimeEvent::Telemetry, S_OK);
+            bool emitTelemetry = false;
+            {
+                std::lock_guard lock(controlMutex_);
+                if (UiEnabled()) continue;
+                const auto now = GetTickCount64();
+                if (nextDiagnosticTelemetryTick_ == 0 || now >= nextDiagnosticTelemetryTick_) {
+                    nextDiagnosticTelemetryTick_ = now + 5000;
+                    emitTelemetry = true;
+                }
             }
+            if (emitTelemetry) Emit(AudioCoreRuntimeEvent::Telemetry, S_OK);
             continue;
         }
+        bool emitTelemetry = false;
         {
             std::lock_guard lock(controlMutex_);
             nextDiagnosticTelemetryTick_ = 0;
@@ -1210,13 +1221,15 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                 const auto now = GetTickCount64();
                 if (nextTelemetryTick_ == 0 || now >= nextTelemetryTick_) {
                     nextTelemetryTick_ = now + 5000;
-                    Emit(AudioCoreRuntimeEvent::Telemetry, S_OK);
+                    emitTelemetry = true;
                 }
             } else {
                 nextTelemetryTick_ = 0;
             }
         }
+        if (emitTelemetry) Emit(AudioCoreRuntimeEvent::Telemetry, S_OK);
     }
+    if (coUninit) CoUninitialize();
     return 0;
 }
 
@@ -1229,7 +1242,6 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
 }
 
 AudioCoreRuntimeStats AudioCoreRuntime::Stats() const noexcept {
-    const auto& coordinator = coordinator_;
     AudioCorePcmFillStats pcmFill{};
     pcmFill.rawFillCalls = rawFillCalls_.load(std::memory_order_acquire);
     pcmFill.fillSuccessWithData = fillSuccessWithData_.load(std::memory_order_acquire);
@@ -1254,9 +1266,10 @@ AudioCoreRuntimeStats AudioCoreRuntime::Stats() const noexcept {
     pcmFill.acceptedFrames = acceptedFrames_.load(std::memory_order_acquire);
     pcmFill.lastResult = lastFillResult_.load(std::memory_order_acquire);
     pcmFill.lastProducedPackets = lastProducedPackets_.load(std::memory_order_acquire);
+    std::lock_guard lock(controlMutex_);
     return AudioCoreRuntimeStats{
-        coordinator.BufferedFrames(), coordinator.Stats(), tap_.Stats(), coordinator.Sink().Stats(),
-        pcmFill,
+        coordinator_.BufferedFrames(), coordinator_.Stats(), tap_.Stats(),
+        coordinator_.Sink().Stats(), pcmFill,
     };
 }
 
@@ -1326,7 +1339,11 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
             PcmEncoding::SignedInteger, true,
             static_cast<std::uint16_t>(decodedLossyAac ? candidates.values[index].validBits : snapshot.registration.sourceBitDepth)};
     }
-    config.sink.endpointId = pendingEndpointId_.empty() ? nativeEndpoint_ : pendingEndpointId_;
+    try {
+        config.sink.endpointId = pendingEndpointId_.empty() ? nativeEndpoint_ : pendingEndpointId_;
+    } catch (const std::bad_alloc&) {
+        return;
+    }
     config.sink.periodFrames = PeriodFrames(format.sampleRate);
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;
@@ -1562,7 +1579,6 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph) noexcept {
         boundConverter_.load(std::memory_order_acquire) != nullptr ||
         coordinator_.Phase() != AudioCoreGatePhase::Off;
     if (hasCapture) {
-        coordinator_.SetSinkResumeBlocked(false);
         const auto converter = boundConverter_.exchange(nullptr, std::memory_order_acq_rel);
         if (converter) {
             tap_.Retire(converter);
@@ -1576,10 +1592,12 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph) noexcept {
         coordinator_.Disable(keepGraph);
         graphBound_ = false;
         boundMediaGeneration_.store(0, std::memory_order_release);
+        boundNativeRate_.store(0, std::memory_order_release);
+        boundNativeChannels_.store(0, std::memory_order_release);
         nativePumpBufferedFrames_.store(0, std::memory_order_release);
         nativePumpSampleRate_.store(0, std::memory_order_release);
         requiredPrebufferFrames_ = 0;
-        nativeFrameCursor_ = 0;
+        nativeFrameCursor_.store(0, std::memory_order_release);
         nextTelemetryTick_ = 0;
     }
     if (!keepGraph || graphConverter_ == kNativeAacPseudoConverter) {
@@ -1692,9 +1710,13 @@ bool AudioCoreRuntime::BindNativeStream(std::uint32_t sampleRate, std::uint32_t 
     graphStarted_ = true;
     nativeStarted_ = true;
     nativeInitialized_ = true;
-    nativeFrameCursor_ = 0;
+    nativeFrameCursor_.store(0, std::memory_order_release);
 
     TryBindGraphLocked();
+    if (graphBound_) {
+        boundNativeRate_.store(sampleRate, std::memory_order_release);
+        boundNativeChannels_.store(channels, std::memory_order_release);
+    }
     return graphBound_;
 }
 
@@ -1708,42 +1730,52 @@ void AudioCoreRuntime::OnNativeRenderData(void* client, const float* samples,
         return;
     }
 
-    const auto rate = nativeClientRate_ != 0 ? nativeClientRate_ : 44100u;
-    if (rate > 48000u) {
+    const auto rate = nativeClientRate_.load(std::memory_order_acquire);
+    if (rate < 8000u || rate > 48000u) {
         // Shared-engine software format (e.g. 384000) is never an AAC stream.
         return;
     }
+    const auto channels = nativeClientChannels_.load(std::memory_order_acquire);
+    if (channels != 2u) return;
 
-    {
-        std::lock_guard lock(controlMutex_);
-        if (graphConverter_ != nullptr && graphConverter_ != kNativeAacPseudoConverter) {
-            return;
-        }
-    }
-
-    const auto channels = nativeClientChannels_ != 0 ? nativeClientChannels_ : 2u;
-
-    if (!graphBound_ || bound != kNativeAacPseudoConverter ||
-        graphRate_ != rate || graphChannels_ != channels) {
+    // Perform any binding/retirement BEFORE entering callbackDepth_ so
+    // BindNativeStream -> RetireCaptureLocked cannot deadlock waiting on itself.
+    if (bound != kNativeAacPseudoConverter ||
+        boundNativeRate_.load(std::memory_order_acquire) != rate ||
+        boundNativeChannels_.load(std::memory_order_acquire) != channels) {
         if (!BindNativeStream(rate, channels)) {
             return;
         }
     }
 
-    if (!graphBound_ || coordinator_.Phase() == AudioCoreGatePhase::Off) return;
+    struct ScopedCallbackDepth final {
+        std::atomic<std::uint32_t>& depth;
+        explicit ScopedCallbackDepth(std::atomic<std::uint32_t>& d) noexcept : depth(d) {
+            depth.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~ScopedCallbackDepth() {
+            depth.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } depthScope(callbackDepth_);
+
+    if (!UiEnabled() ||
+        boundConverter_.load(std::memory_order_acquire) != kNativeAacPseudoConverter ||
+        coordinator_.Phase() == AudioCoreGatePhase::Off) {
+        return;
+    }
 
     if (silent || !samples) {
-        static const float kSilence[4096]{};
+        static constexpr float kSilence[4096]{};
         std::uint32_t remaining = frames;
         while (remaining > 0) {
             const auto chunk = std::min<std::uint32_t>(remaining, 2048u);
-            coordinator_.PushP0Interleaved(nativeFrameCursor_, kSilence, chunk, false, false);
-            nativeFrameCursor_ += chunk;
+            const auto cursor = nativeFrameCursor_.fetch_add(chunk, std::memory_order_acq_rel);
+            coordinator_.PushP0Interleaved(cursor, kSilence, chunk, false, false);
             remaining -= chunk;
         }
     } else {
-        coordinator_.PushP0Interleaved(nativeFrameCursor_, samples, frames, false, false);
-        nativeFrameCursor_ += frames;
+        const auto cursor = nativeFrameCursor_.fetch_add(frames, std::memory_order_acq_rel);
+        coordinator_.PushP0Interleaved(cursor, samples, frames, false, false);
     }
     Wake();
 }
